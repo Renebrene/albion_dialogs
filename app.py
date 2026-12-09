@@ -842,6 +842,7 @@ def transcribe_with_ollama(
             "role": "user",
             "content": prompt,
         }],
+        think=False,   # disable extended thinking for speed + output-only
         options={
             "temperature": 0.1,
             "seed": 42,
