@@ -96,3 +96,17 @@ Server stores state in `data/albion_dialogs.db` (SQLite); uploaded files in `dat
 - **App defaults** (footer settings): model type, model, language (`ru`), device (`cuda`), compute type (`float32`), VAD, streaming where supported, comment, name. Saved server-side `data/settings.json`.
 - **CUDA OOM recovery**: retry `cuda float32` → `cuda int8` → `cpu float32`, release Ollama GPU memory on OOM; last-resort CPU retry for streaming.
 - **CUDA 12** runtime libraries (incl. Ollama `cuda_v12`) are preloaded when available; otherwise CPU fallback.
+
+
+### Per-job speaker diarization controls
+- **num_speakers**: `-1`/empty = auto; positive integer = fixed speaker count;
+- **diarization_threshold**: clustering sensitivity (default `0.5`); test `0.3` / `0.5` / `0.7`;
+- env defaults: `ALBION_NUM_SPEAKERS`, `ALBION_DIARIZATION_THRESHOLD`, `ALBION_DIARIZATION_MIN_ON`, `ALBION_DIARIZATION_MIN_OFF`;
+- diarization cache is keyed by clustering params.
+
+### Tested on `00 (1)`
+- ~17 min mono/denoised `00 (1)`;
+- tested `tiny`, `large-v3-turbo`, `large-v3`, `num_speakers=2/3/4`, `num_speakers=-1`, `threshold=0.3/0.5/0.7`, VAD, Russian, CPU + CUDA int8;
+- `large-v3-turbo` + CUDA int8 + VAD is recommended for speed;
+- `large-v3` + CUDA int8 is recommended when accuracy > speed; CPU reliable fallback;
+- speaker separated output generated; on difficult dialogue attribution varies with clustering; explicit `num_speakers` helps if count is known.
