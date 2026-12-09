@@ -110,7 +110,7 @@ except ImportError:
 # Configuration
 APP_PORT = 5005  # Low-traffic port
 APP_HOST = "0.0.0.0"
-MAX_CONTENT_LENGTH = 500 * 1024 * 1024  # 500MB max upload
+MAX_CONTENT_LENGTH = 5 * 1024 * 1024 * 1024  # 5 GB max upload (large audio/video)
 
 # Allowed extensions
 ALLOWED_EXTENSIONS = {

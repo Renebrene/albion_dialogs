@@ -1020,9 +1020,38 @@
             files.forEach(f => formData.append('files', f));
             
             showStatus(`Загрузка ${files.length} файл(ов)...`, 'info');
+            
+            const uploadUrl = window.location.origin + '/api/uploads';
+            
+            // Light preflight - helps distinguish server-down vs upload-processing errors
+            let serverReachable = true;
             try {
-                const resp = await fetch('/api/uploads', { method: 'POST', body: formData });
-                let data = null; try { data = await resp.json(); } catch (_) {}
+                const health = await fetch(window.location.origin + '/api/health', { method: 'GET' });
+                serverReachable = health.ok;
+            } catch (_) { serverReachable = false; }
+            if (!serverReachable) {
+                showStatus('Ошибка загрузки: сервер недоступен. Проверьте, что app.py запущен и адрес страницы открыт с того же сервера.', 'error');
+                return;
+            }
+            
+            async function doUpload() {
+                return fetch(uploadUrl, { method: 'POST', body: formData });
+            }
+            
+            try {
+                let resp;
+                try {
+                    resp = await doUpload();
+                } catch (networkErr) {
+                    // One retry for transient network reset; then report diagnostics
+                    console.warn('Upload network error, retrying once:', networkErr);
+                    showStatus('Сеть не ответила, повторяю загрузку...', 'info');
+                    resp = await doUpload();
+                }
+                
+                let data = null;
+                try { data = await readJsonResponse(resp); } catch (_) { data = null; }
+                
                 if (resp.ok) {
                     const created = (data && data.jobs) || [];
                     const errors = (data && data.errors) || [];
@@ -1036,8 +1065,19 @@
                         if (!job || !job.id) continue;
                         await restartJob(job.id);
                     }
-                } else showStatus((data && (data.error || data.description)) || 'Ошибка загрузки', 'error');
-            } catch (err) { showStatus(`Ошибка загрузки: ${err.message}`, 'error'); }
+                } else {
+                    const serverMsg = (data && (data.error || data.description)) || `HTTP ${resp.status}`;
+                    showStatus(`Ошибка загрузки: ${serverMsg}`, 'error');
+                }
+            } catch (err) {
+                const message = err.message || 'Failed to fetch';
+                let hint = '';
+                if (message === 'Failed to fetch') {
+                    hint = '\nПроверьте: сервер запущен; страница открыта с адреса сервера; сеть не оборвалась; файл не повреждён и не превышает лимит; на диске есть место.';
+                }
+                showStatus(`Ошибка загрузки: ${message}${hint}`, 'error');
+                console.error('Upload error:', err);
+            }
         }
 
         // ---------- Per-job settings popup ----------
