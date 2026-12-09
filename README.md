@@ -110,3 +110,16 @@ Server stores state in `data/albion_dialogs.db` (SQLite); uploaded files in `dat
 - `large-v3-turbo` + CUDA int8 + VAD is recommended for speed;
 - `large-v3` + CUDA int8 is recommended when accuracy > speed; CPU reliable fallback;
 - speaker separated output generated; on difficult dialogue attribution varies with clustering; explicit `num_speakers` helps if count is known.
+
+
+### Stronger no-token diarization embedding (optional)
+```bash
+mkdir -p models/diarization
+curl -L https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_large_sv_zh-cn_3dspeaker_16k.onnx \
+  -o models/diarization/3dspeaker_eres2net_large_16k.onnx
+ALBION_DIARIZATION_EMBEDDING_MODEL="$PWD/models/diarization/3dspeaker_eres2net_large_16k.onnx" python3 app.py
+```
+- `ALBION_DIARIZATION_EMBEDDING_MODEL` can point to any sherpa-onnx speaker embedding `.onnx`.
+- `3dspeaker_eres2net_large_16k.onnx` downloaded + smoke-tested; produces larger speaker blocks on sample; **accuracy not guaranteed**, language/domain matching matters.
+- `nemo_en_titanet_large.onnx`, Wespeaker ResNet, CAM++ etc. from sherpa-onnx `speaker-recongition-models` can also be tested.
+- **Stronger `pyannote/speaker-diarization-3.1`, WhisperX + pyannote, NeMo**: install separately; `pyannote/speaker-diarization-3.1` requires HF token + accepting model conditions; no token provided.
