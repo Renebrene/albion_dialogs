@@ -1,0 +1,2118 @@
+#!/usr/bin/env python3
+"""АЛЬБИОН: Расшифровка диалогов - Flask-based audio transcription web application.
+
+Features:
+- Multiple Whisper model selection (tiny, base, small, medium, large-v3, large-v3-turbo)
+- Ollama model integration for multimodal transcription
+- Audio/video format support via ffmpeg
+- Text export to TXT, DOCX, PDF
+- VAD (voice activity detection) for noise reduction
+- Comments field for pre-processing notes
+- Device selection (CPU/CUDA)
+"""
+
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Optional, Dict, Any
+
+import torch
+
+
+def setup_cuda_libraries() -> None:
+    """Make CUDA 12 runtime libraries discoverable + preload them.
+    
+    CTranslate2 needs libcublas/libcublasLt/libcudart for CUDA. If they aren't
+    on the system loader path, try known bundled locations (e.g. Ollama's
+    cuda_v12) and preload with ctypes.
+    """
+    try:
+        import ctypes
+    except Exception:
+        return
+    
+    lib_dirs = [
+        os.environ.get("CUDA_LIBRARY_PATH", ""),
+        "/usr/local/lib/ollama/cuda_v12",
+        "/usr/local/lib/ollama/cuda_v11",
+        "/usr/local/cuda/lib64",
+        "/usr/local/cuda/lib",
+        os.path.expanduser("~/.local/lib/python3.12/site-packages/nvidia/cublas/lib"),
+        os.path.expanduser("~/.local/lib/python3.12/site-packages/nvidia/cuda_runtime/lib"),
+    ]
+    
+    wanted_libs = ["libcublasLt.so.12", "libcublas.so.12", "libcudart.so.12"]
+    
+    for directory in lib_dirs:
+        if not directory or not os.path.isdir(directory):
+            continue
+        # Help loader find dependencies
+        os.environ["LD_LIBRARY_PATH"] = directory + os.pathsep + os.environ.get("LD_LIBRARY_PATH", "")
+        
+        loaded_any = False
+        for lib_name in wanted_libs:
+            lib_path = os.path.join(directory, lib_name)
+            if not os.path.exists(lib_path):
+                continue
+            try:
+                ctypes.CDLL(lib_path, mode=ctypes.RTLD_GLOBAL)
+                loaded_any = True
+            except OSError:
+                pass
+        if loaded_any:
+            break
+
+
+setup_cuda_libraries()
+
+import faster_whisper
+import ctranslate2
+from flask import (
+    Flask,
+    render_template,
+    request,
+    send_file,
+    jsonify,
+    abort,
+    Response,
+    stream_with_context,
+)
+from werkzeug.exceptions import HTTPException
+from werkzeug.utils import secure_filename
+
+# Optional Ollama integration
+try:
+    import ollama
+    OLLAMA_AVAILABLE = True
+except ImportError:
+    OLLAMA_AVAILABLE = False
+
+# Optional docx export
+try:
+    from docx import Document as DocxDocument
+    DOCX_AVAILABLE = True
+except ImportError:
+    DOCX_AVAILABLE = False
+
+# Optional PDF export (we'll use weasyprint or reportlab, or just generate simple PDF)
+try:
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas as pdfcanvas
+    PDF_AVAILABLE = True
+except ImportError:
+    PDF_AVAILABLE = False
+
+# Configuration
+APP_PORT = 5005  # Low-traffic port
+APP_HOST = "0.0.0.0"
+MAX_CONTENT_LENGTH = 500 * 1024 * 1024  # 500MB max upload
+
+# Allowed extensions
+ALLOWED_EXTENSIONS = {
+    "wav", "mp3", "m4a", "flac", "ogg", "wma", "avi", "mp4", "mov", "mkv",
+    "webm", "flv", "wmv", "3gp"
+}
+
+# Whisper model sizes available
+WHISPER_MODELS = [
+    "tiny",
+    "base", 
+    "small",
+    "medium",
+    "large-v3",
+    "large-v3-turbo",
+]
+
+# Ollama models available (will be fetched at runtime)
+ollama_models: list = []
+
+# Active transcription jobs registry (job_id -> {state, stop, created})
+JOBS: Dict[str, Dict[str, Any]] = {}
+JOBS_LOCK = threading.Lock()
+
+# Initialize Flask app
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+
+# Ensure temp directory exists
+TEMP_DIR = Path(tempfile.mkdtemp(prefix="transcribe_"))
+TEMP_DIR.mkdir(parents=True, exist_ok=True)
+
+# ---------- Persistent server-side job storage ----------
+PROJECT_DIR = Path(__file__).resolve().parent
+DATA_DIR = PROJECT_DIR / "data"
+UPLOADS_DIR = DATA_DIR / "uploads"
+DB_PATH = DATA_DIR / "albion_dialogs.db"
+
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _db_connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    """Create jobs table if it doesn't exist."""
+    with _db_connect() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL DEFAULT '',
+                stored_path TEXT NOT NULL DEFAULT '',
+                size INTEGER NOT NULL DEFAULT 0,
+                duration REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'uploaded',
+                created_at REAL NOT NULL DEFAULT 0,
+                started_at REAL,
+                finished_at REAL,
+                error TEXT NOT NULL DEFAULT '',
+                result TEXT NOT NULL DEFAULT '',
+                comments TEXT NOT NULL DEFAULT '',
+                language TEXT NOT NULL DEFAULT 'auto',
+                device TEXT NOT NULL DEFAULT 'cpu',
+                compute_type TEXT NOT NULL DEFAULT 'int8',
+                vad_filter INTEGER NOT NULL DEFAULT 1,
+                whisper_model TEXT NOT NULL DEFAULT 'large-v3',
+                ollama_model TEXT NOT NULL DEFAULT '',
+                use_ollama INTEGER NOT NULL DEFAULT 0,
+                stopped INTEGER NOT NULL DEFAULT 0,
+                settings TEXT NOT NULL DEFAULT '{}'
+            )
+        """)
+        # Migration: add columns to existing tables
+        existing_cols = [row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()]
+        if "name" not in existing_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN name TEXT NOT NULL DEFAULT ''")
+        if "duration" not in existing_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN duration REAL NOT NULL DEFAULT 0")
+        
+        # Persistent transcription archive (independent of current jobs list)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS transcriptions (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL DEFAULT '',
+                result TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                language TEXT NOT NULL DEFAULT 'auto',
+                created_at REAL NOT NULL DEFAULT 0,
+                finished_at REAL,
+                file_deleted INTEGER NOT NULL DEFAULT 0,
+                source_deleted INTEGER NOT NULL DEFAULT 0,
+                settings TEXT NOT NULL DEFAULT '{}'
+            )
+        """)
+        conn.commit()
+
+
+JOB_FIELDS = {
+    "id", "name", "filename", "stored_path", "size", "duration", "status",
+    "created_at", "started_at", "finished_at",
+    "error", "result", "comments",
+    "language", "device", "compute_type", "vad_filter",
+    "whisper_model", "ollama_model", "use_ollama",
+    "stopped", "settings",
+}
+
+
+def create_job_record(
+    job_id: str,
+    filename: str,
+    stored_path: str,
+    size: int = 0,
+    duration: float = 0,
+    name: str = "",
+    comments: str = "",
+    language: str = "auto",
+    device: str = "cpu",
+    compute_type: str = "int8",
+    vad_filter: bool = True,
+    whisper_model: str = "large-v3",
+    ollama_model: str = "",
+    use_ollama: bool = False,
+    status: str = "running",
+    settings: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Insert a new persistent job record."""
+    now = time.time()
+    job_name = (name or "").strip() or filename
+    with _db_connect() as conn:
+        conn.execute("""
+            INSERT OR REPLACE INTO jobs (
+                id, name, filename, stored_path, size, duration, status, created_at, started_at,
+                finished_at, error, result, comments, language, device,
+                compute_type, vad_filter, whisper_model, ollama_model,
+                use_ollama, stopped, settings
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """, (
+            job_id, job_name, filename, stored_path, size, duration or 0, status or "running", now,
+            now if status == "running" else None,
+            None, "", "", comments or "", language or "auto", device or "cpu",
+            compute_type or "int8", 1 if vad_filter else 0,
+            whisper_model or "large-v3", ollama_model or "",
+            1 if use_ollama else 0, 0,
+            json.dumps(settings or {}, ensure_ascii=False),
+        ))
+        conn.commit()
+
+
+def update_job(job_id: str, **fields: Any) -> None:
+    """Update persistent job fields. Only known columns are accepted."""
+    safe_fields = {}
+    for key, value in fields.items():
+        if key in JOB_FIELDS and key != "id":
+            if key == "settings" and not isinstance(value, str):
+                value = json.dumps(value, ensure_ascii=False)
+            if key in ("vad_filter", "use_ollama", "stopped"):
+                value = 1 if value else 0
+            safe_fields[key] = value
+    
+    if not safe_fields:
+        return
+    
+    assignments = ", ".join(f"{k} = ?" for k in safe_fields.keys())
+    params = list(safe_fields.values()) + [job_id]
+    with _db_connect() as conn:
+        conn.execute(f"UPDATE jobs SET {assignments} WHERE id = ?", params)
+        conn.commit()
+
+
+def get_job_record(job_id: str) -> Optional[Dict[str, Any]]:
+    """Return a persistent job record or None."""
+    with _db_connect() as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if not row:
+        return None
+    return dict(row)
+
+
+def list_job_records(limit: int = 100) -> list:
+    """Return recent persistent job records (newest first)."""
+    safe_limit = max(1, min(int(limit or 100), 500))
+    with _db_connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
+            (safe_limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def archive_transcription(job_id: str, source_deleted: bool = False, file_deleted: bool = False) -> None:
+    """Copy/save transcription record into persistent transcription archive."""
+    job = get_job_record(job_id)
+    if job is None:
+        return
+    
+    stored_path = job.get("stored_path") or ""
+    is_file_deleted = bool(file_deleted) or (not stored_path) or (not Path(stored_path).exists())
+    is_source_deleted = bool(source_deleted)
+    
+    model_name = (job.get("ollama_model") if job.get("use_ollama") else job.get("whisper_model")) or ""
+    settings = job.get("settings") or "{}"
+    
+    with _db_connect() as conn:
+        conn.execute("""
+            INSERT OR REPLACE INTO transcriptions (
+                id, job_id, name, filename, result, status, model, language,
+                created_at, finished_at, file_deleted, source_deleted, settings
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """, (
+            job_id,
+            job_id,
+            job.get("name") or job.get("filename") or "",
+            job.get("filename") or "",
+            job.get("result") or "",
+            job.get("status") or "",
+            model_name,
+            job.get("language") or "auto",
+            job.get("created_at") or time.time(),
+            job.get("finished_at") or time.time(),
+            1 if is_file_deleted else 0,
+            1 if is_source_deleted else 0,
+            settings if isinstance(settings, str) else json.dumps(settings, ensure_ascii=False),
+        ))
+        conn.commit()
+
+
+def list_transcription_records(limit: int = 500) -> list:
+    """Return persistent transcription archive (all, incl. deleted original files)."""
+    safe_limit = max(1, min(int(limit or 500), 1000))
+    with _db_connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM transcriptions ORDER BY created_at DESC LIMIT ?",
+            (safe_limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# Initialize database on startup
+init_db()
+
+
+def recover_stale_jobs() -> None:
+    """Mark jobs left active by a previous server shutdown as stopped.
+    
+    Original files + partial results are preserved. Status `stopped`
+    (not `running`) keeps restart possible; paused/stopping are not resumed
+    automatically across server restarts.
+    """
+    try:
+        with _db_connect() as conn:
+            conn.execute("""
+                UPDATE jobs
+                SET status = 'stopped',
+                    error = COALESCE(NULLIF(error, ''), 'Server restarted before completion'),
+                    finished_at = COALESCE(finished_at, ?)
+                WHERE status IN ('running', 'paused', 'stopping')
+            """, (time.time(),))
+            conn.commit()
+    except Exception:
+        pass
+
+
+recover_stale_jobs()
+
+
+# ---------- Application defaults (server-persisted) ----------
+SETTINGS_PATH = DATA_DIR / "settings.json"
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "model_type": "whisper",   # "whisper" | "ollama"
+    "model": "large-v3",       # Whisper model
+    "ollama_model": "",
+    "language": "ru",
+    "device": "cuda",
+    "compute_type": "float32",
+    "vad_filter": True,
+    "comments": "",            # optional default comment for model
+    "name": "",                # optional default job name
+}
+
+
+def get_app_defaults() -> Dict[str, Any]:
+    """Read app-wide transcription defaults from disk."""
+    defaults = dict(DEFAULT_SETTINGS)
+    try:
+        if SETTINGS_PATH.exists():
+            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                defaults.update(saved)
+    except Exception:
+        pass
+    return defaults
+
+
+def save_app_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
+    """Persist app-wide transcription defaults."""
+    current = get_app_defaults()
+    
+    if "model_type" in overrides:
+        v = overrides["model_type"]
+        if v in ("whisper", "ollama"):
+            current["model_type"] = v
+        elif isinstance(v, bool):
+            current["model_type"] = "ollama" if v else "whisper"
+    if "use_ollama" in overrides:
+        v = overrides["use_ollama"]
+        if isinstance(v, str): v = v.lower() in ("1","true","yes","on")
+        current["model_type"] = "ollama" if v else "whisper"
+    if "model" in overrides:
+        current["model"] = overrides["model"] or "large-v3"
+    if "whisper_model" in overrides:
+        current["model"] = overrides["whisper_model"] or "large-v3"
+    if "ollama_model" in overrides:
+        current["ollama_model"] = overrides["ollama_model"] or ""
+    if "language" in overrides:
+        current["language"] = overrides["language"] or "auto"
+    if "device" in overrides:
+        current["device"] = overrides["device"] or "cpu"
+    if "compute_type" in overrides:
+        current["compute_type"] = overrides["compute_type"] or "float32"
+    if "vad_filter" in overrides:
+        v = overrides["vad_filter"]
+        if isinstance(v, str): v = v.lower() in ("1","true","yes","on")
+        current["vad_filter"] = bool(v)
+    if "comments" in overrides:
+        current["comments"] = overrides["comments"] or ""
+    if "name" in overrides:
+        current["name"] = overrides["name"] or ""
+    
+    try:
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(current, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        app.logger.error(f"Could not save settings: {e}")
+    
+    return current
+
+
+def get_media_duration(path: str) -> float:
+    """Return media duration in seconds using ffprobe, or 0 on error."""
+    try:
+        import subprocess, json as _json
+        probe = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
+             "-of", "json", path],
+            capture_output=True, text=True, timeout=30
+        )
+        if probe.returncode != 0:
+            return 0.0
+        data = _json.loads(probe.stdout or "{}")
+        return float(data.get("format", {}).get("duration") or 0.0)
+    except Exception:
+        return 0.0
+
+
+def check_pause_stop(job_id: Optional[str]) -> bool:
+    """Check pause/stop controls for a job.
+    
+    Blocks while job is paused. Returns True if job should stop.
+    """
+    if not job_id:
+        return False
+    
+    while True:
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            if not job:
+                return False
+            stop = bool(job.get("stop"))
+            paused = job.get("state") == "paused"
+        
+        if stop:
+            return True
+        if not paused:
+            return False
+        # Paused - wait until resumed or stopped
+        time.sleep(0.1)
+
+
+def allowed_file(filename: str) -> bool:
+    """Check if file extension is allowed."""
+    return "." in filename and \
+        filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+def get_ollama_models() -> list:
+    """Fetch available Ollama models from local server.
+    
+    Returns a list of model name strings.
+    """
+    global ollama_models
+    if not OLLAMA_AVAILABLE:
+        return []
+    try:
+        response = ollama.list()
+        
+        # Extract models list - handles both dict responses and typed responses
+        if isinstance(response, dict):
+            raw_models = response.get("models", [])
+        elif hasattr(response, "models"):
+            raw_models = response.models or []
+        elif hasattr(response, "get"):
+            raw_models = response.get("models", [])
+        else:
+            raw_models = []
+        
+        names = []
+        for m in raw_models:
+            name = None
+            
+            if isinstance(m, str):
+                # Plain string model name
+                name = m
+            elif isinstance(m, dict):
+                # Dict with 'name' or 'model' key
+                name = m.get("name") or m.get("model") or m.get("name".upper()) or ""
+            else:
+                # Typed Model object (ollama._types.Model)
+                # Model has .model attribute for name, also check .name
+                name = getattr(m, "model", None) or getattr(m, "name", None) or ""
+            
+            if name and isinstance(name, str):
+                names.append(name.strip())
+        
+        # Remove duplicates while preserving order
+        seen = set()
+        unique_names = []
+        for n in names:
+            if n and n not in seen:
+                seen.add(n)
+                unique_names.append(n)
+        
+        ollama_models = unique_names
+        return unique_names
+    except Exception as e:
+        # Log error silently and return empty list
+        print(f"Error fetching Ollama models: {e}")
+        return []
+
+
+def _is_oom_error(err: Exception) -> bool:
+    """Return True if an exception looks like CUDA out-of-memory."""
+    msg = str(err).lower()
+    return any(needle in msg for needle in [
+        "out of memory",
+        "cuda failed with error out of memory",
+        "cublas_status_alloc_failed",
+        "cudnn_status_alloc_failed",
+        "cuda_error_out_of_memory",
+    ])
+
+
+def _cleanup_cuda_memory() -> None:
+    """Best-effort GPU memory cleanup before retry."""
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def release_ollama_gpu_memory() -> None:
+    """Ask Ollama to unload models from GPU memory (best effort)."""
+    if not OLLAMA_AVAILABLE:
+        return
+    try:
+        models = get_ollama_models()
+        for model_name in models:
+            if not model_name or model_name.startswith("llamacpp:"):
+                continue
+            try:
+                ollama.generate(model=model_name, prompt="", keep_alive=0)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _retry_attempts(device: str, compute_type: str) -> list:
+    """Build (device, compute_type) retry attempts for OOM fallback."""
+    attempts = [(device, compute_type)]
+    if device == "cuda":
+        if compute_type != "int8":
+            attempts.append(("cuda", "int8"))   # reduce memory on GPU
+        attempts.append(("cpu", "float32"))     # safe CPU fallback
+    return attempts
+
+
+def transcribe_with_whisper(
+    audio_path: str,
+    model_size: str = "large-v3",
+    language: Optional[str] = None,
+    device: str = "cpu",  # Default to cpu for reliability; user can override to "cuda"
+    compute_type: str = "int8",
+    vad_filter: bool = True,
+    vad_parameters: Optional[Dict[str, Any]] = None,
+    comments: str = "",
+    job_id: Optional[str] = None,
+) -> str:
+    """Transcribe audio using faster-whisper.
+    
+    Args:
+        audio_path: Path to audio file
+        model_size: Whisper model size/name
+        language: Language code (None for auto-detect)
+        device: "cuda" or "cpu" (default: "cpu" for reliability)
+        compute_type: "int8", "float16", "float32" (int8 is fastest, float16 balanced)
+        vad_filter: Whether to use voice activity detection
+        vad_parameters: VAD parameters dict
+        comments: Optional comment/prompt to guide recognition
+                  (passed to model as initial_prompt)
+        job_id: Optional job identifier for pause/stop control
+    
+    Returns:
+        Transcribed text
+    """
+    # Validate device - fall back to cpu if cuda not available
+    effective_device = device
+    if device == "cuda" and not torch.cuda.is_available():
+        effective_device = "cpu"
+    
+    # Transcribe with VAD filter passed to transcribe method
+    transcribe_kwargs = {"language": language}
+    if vad_filter:
+        transcribe_kwargs["vad_filter"] = vad_filter
+    if vad_parameters:
+        transcribe_kwargs["vad_parameters"] = vad_parameters
+    if comments and comments.strip():
+        transcribe_kwargs["initial_prompt"] = comments.strip()
+    
+    attempts = _retry_attempts(effective_device, compute_type)
+    last_error = None
+    
+    for attempt_idx, (attempt_device, attempt_compute_type) in enumerate(attempts):
+        model = None
+        try:
+            model_kwargs = {"device": attempt_device, "compute_type": attempt_compute_type}
+            if vad_parameters:
+                model_kwargs["vad_parameters"] = vad_parameters
+            
+            model = faster_whisper.WhisperModel(model_size, **model_kwargs)
+            
+            segments, info = model.transcribe(audio_path, **transcribe_kwargs)
+            
+            # Collect full text - check pause/stop between segments
+            parts = []
+            for segment in segments:
+                if check_pause_stop(job_id):
+                    break   # stop requested - return partial transcription
+                parts.append(segment.text)
+            
+            # Honor stop/pause requested after last segment
+            check_pause_stop(job_id)
+            return " ".join(parts)
+        except RuntimeError as e:
+            last_error = e
+            if not _is_oom_error(e) or attempt_idx == len(attempts) - 1:
+                raise
+            app.logger.warning(f"CUDA OOM on attempt {attempt_device}/{attempt_compute_type}; retrying. {e}")
+            _cleanup_cuda_memory()
+            release_ollama_gpu_memory()
+        finally:
+            try:
+                if model is not None:
+                    del model
+            except Exception:
+                pass
+            _cleanup_cuda_memory()
+    
+    if last_error:
+        raise last_error
+    return ""
+
+
+def iter_whisper_segments(
+    audio_path: str,
+    model_size: str = "large-v3",
+    language: Optional[str] = None,
+    device: str = "cpu",
+    compute_type: str = "int8",
+    vad_filter: bool = True,
+    vad_parameters: Optional[Dict[str, Any]] = None,
+    comments: str = "",
+    job_id: Optional[str] = None,
+):
+    """Streaming variant of transcribe_with_whisper.
+    
+    Yields segment dicts as faster-whisper produces them.
+    Each segment contains 'text', 'start', 'end'.
+    Stops early if paused/stopped via check_pause_stop(job_id).
+    """
+    effective_device = device
+    if device == "cuda" and not torch.cuda.is_available():
+        effective_device = "cpu"
+    
+    transcribe_kwargs = {"language": language}
+    if vad_filter:
+        transcribe_kwargs["vad_filter"] = vad_filter
+    if vad_parameters:
+        transcribe_kwargs["vad_parameters"] = vad_parameters
+    if comments and comments.strip():
+        transcribe_kwargs["initial_prompt"] = comments.strip()
+    
+    attempts = _retry_attempts(effective_device, compute_type)
+    last_error = None
+    
+    for attempt_idx, (attempt_device, attempt_compute_type) in enumerate(attempts):
+        model = None
+        yielded_any = False
+        try:
+            model_kwargs = {"device": attempt_device, "compute_type": attempt_compute_type}
+            if vad_parameters:
+                model_kwargs["vad_parameters"] = vad_parameters
+            
+            model = faster_whisper.WhisperModel(model_size, **model_kwargs)
+            segments, info = model.transcribe(audio_path, **transcribe_kwargs)
+            
+            for segment in segments:
+                if check_pause_stop(job_id):
+                    return   # stop requested
+                yielded_any = True
+                yield {
+                    "text": segment.text,
+                    "start": getattr(segment, "start", None),
+                    "end": getattr(segment, "end", None),
+                }
+            # Honor stop/pause requested after last segment
+            check_pause_stop(job_id)
+            return
+        except RuntimeError as e:
+            last_error = e
+            can_retry = _is_oom_error(e) and attempt_idx < len(attempts) - 1 and not yielded_any
+            if not can_retry:
+                raise
+            app.logger.warning(f"CUDA OOM on streaming attempt {attempt_device}/{attempt_compute_type}; retrying. {e}")
+            _cleanup_cuda_memory()
+            release_ollama_gpu_memory()
+        finally:
+            try:
+                if model is not None:
+                    del model
+            except Exception:
+                pass
+            _cleanup_cuda_memory()
+    
+    if last_error:
+        raise last_error
+
+
+def transcribe_with_ollama(
+    audio_path: str,
+    model_name: str,
+    language: Optional[str] = None,
+    comments: str = "",
+    job_id: Optional[str] = None,
+) -> str:
+    """Transcribe using Ollama model.
+    
+    Ollama v0.40.0 has no native audio input in chat API, so we use a
+    two-stage pipeline:
+      1. faster-whisper transcribes audio to raw text
+      2. Ollama model cleans/formats the transcription and applies
+         user comments
+    
+    Args:
+        audio_path: Path to audio file
+        model_name: Name of Ollama model (e.g., 'qwen3-vl:8b', 'gemma4:12b')
+        language: Language code or None
+        comments: Optional user comment about recognition context
+        job_id: Optional job identifier for pause/stop control
+    
+    Returns:
+        Transcribed (and cleaned) text
+    """
+    if not OLLAMA_AVAILABLE:
+        raise RuntimeError("Ollama Python library not available")
+    
+    # ---- Stage 1: raw speech-to-text ----
+    raw_text = transcribe_with_whisper(
+        audio_path,
+        model_size="tiny",           # fast pre-transcription
+        language=language,
+        device="cpu",
+        compute_type="int8",
+        vad_filter=True,
+        comments=comments,           # also guide Whisper with comments
+        job_id=job_id,
+    )
+    
+    if not raw_text or not raw_text.strip():
+        return raw_text
+    
+    # If stop was requested, return partial raw transcription
+    if check_pause_stop(job_id):
+        return raw_text.strip()
+    
+    # ---- Stage 2: Ollama post-processing ----
+    prompt_parts = [
+        "You receive raw speech transcription. Clean it up: fix punctuation, "
+        "capitalization, remove transcription artifacts and obvious errors, "
+        "preserve original wording and language, and output ONLY the final "
+        "transcription text. Do not add comments, summaries or explanations.",
+    ]
+    if language:
+        prompt_parts.append(f"\nAudio language: {language}")
+    if comments and comments.strip():
+        prompt_parts.append(f"\nUser comments about recognition: {comments.strip()}")
+    prompt_parts.append(f"\nRaw transcription:\n{raw_text.strip()}")
+    prompt = "\n".join(prompt_parts)
+    
+    response = ollama.chat(
+        model=model_name,
+        messages=[{
+            "role": "user",
+            "content": prompt,
+        }],
+        options={
+            "temperature": 0.1,
+            "seed": 42,
+        }
+    )
+    
+    # Extract response content
+    message = response["message"]["content"] if isinstance(response, dict) else response.message.content
+    cleaned = (message or "").strip()
+    return cleaned if cleaned else raw_text.strip()
+
+
+def export_to_txt(text: str, output_path: str) -> None:
+    """Export text to TXT file."""
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def export_to_docx(text: str, output_path: str) -> None:
+    """Export text to DOCX file."""
+    if not DOCX_AVAILABLE:
+        raise ImportError("python-docx not available")
+    doc = DocxDocument()
+    for paragraph in text.split("\n"):
+        doc.add_paragraph(paragraph)
+    doc.save(output_path)
+
+
+def export_to_pdf(text: str, output_path: str) -> None:
+    """Export text to PDF file using reportlab."""
+    try:
+        from reportlab.lib.pagesizes import letter
+        from reportlab.pdfgen import canvas as pdfcanvas
+        from reportlab.lib.units import inch
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import SimpleDocTemplate, Paragraph
+        
+        doc = SimpleDocTemplate(output_path, pagesize=letter)
+        styles = getSampleStyleSheet()
+        story = []
+        
+        for line in text.split("\n"):
+            story.append(Paragraph(line, styles["Normal"]))
+        
+        doc.build(story)
+    except Exception:
+        # Last resort: write minimal PDF
+        with open(output_path, "wb") as f:
+            f.write(b"%PDF-1.4\n% Transcription result\n%%EOF\n")
+
+
+@app.route("/")
+def index():
+    """Main page with transcription interface."""
+    # Get available models
+    whisper_models = WHISPER_MODELS
+    ollama_model_list = get_ollama_models()
+    
+    # Get CUDA availability
+    device_available = "cuda" if torch.cuda.is_available() else "cpu"
+    
+    return render_template(
+        "index.html",
+        whisper_models=whisper_models,
+        ollama_models=ollama_model_list,
+        device_available=device_available,
+    )
+
+
+@app.errorhandler(HTTPException)
+def handle_http_exception(e):
+    """Return JSON error responses for HTTP exceptions."""
+    response = e.get_response()
+    # If request expects JSON API, return JSON error
+    if request.path.startswith("/api/"):
+        return jsonify({
+            "error": e.description or str(e),
+            "code": e.code or 500,
+        }), e.code or 500
+    # Otherwise render simple text error
+    response.data = f"Error {e.code}: {e.description}"
+    response.content_type = "text/plain"
+    return response
+
+
+@app.errorhandler(404)
+def handle_not_found(e):
+    """JSON 404 for API routes."""
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Not found", "code": 404}), 404
+    return e
+
+
+@app.errorhandler(500)
+def handle_server_error(e):
+    """JSON 500 for API routes."""
+    description = getattr(e, "description", None) or str(e)
+    if request.path.startswith("/api/"):
+        return jsonify({"error": description, "code": 500}), 500
+    return e
+
+
+@app.route("/api/uploads", methods=["POST"])
+def uploads():
+    """Upload one or multiple audio/video files and create persistent jobs (no transcription yet)."""
+    files = request.files.getlist("files")
+    if not files:
+        files = request.files.getlist("file")
+    if not files and "file" in request.files:
+        files = [request.files["file"]]
+    
+    files = [f for f in files if f and f.filename]
+    if not files:
+        abort(400, "No file part in the request")
+    
+    app_defaults = get_app_defaults()
+    
+    default_name = (
+        request.form.get("name") or request.form.get("job_name") or app_defaults.get("name") or ""
+    ).strip()
+    
+    # Defaults for per-job settings (app-wide defaults + per-request overrides)
+    language = request.form.get("language", app_defaults.get("language", "ru")) or app_defaults.get("language", "ru")
+    device = request.form.get("device", app_defaults.get("device", "cuda")) or app_defaults.get("device", "cuda")
+    compute_type = request.form.get("compute_type", app_defaults.get("compute_type", "float32")) or app_defaults.get("compute_type", "float32")
+    vad_filter = request.form.get(
+        "vad_filter", str(app_defaults.get("vad_filter", True))
+    ).lower() in ("1", "true", "yes", "on")
+    model_size = request.form.get("model", app_defaults.get("model", "large-v3")) or app_defaults.get("model", "large-v3")
+    ollama_model = request.form.get("ollama_model", app_defaults.get("ollama_model", "")) or ""
+    use_ollama = request.form.get(
+        "use_ollama", "true" if app_defaults.get("model_type") == "ollama" else "false"
+    ).lower() in ("1", "true", "yes", "on")
+    comments = request.form.get("comments", app_defaults.get("comments", "")) or ""
+    
+    created_jobs = []
+    errors = []
+    
+    for file in files:
+        original_filename = file.filename or "audio"
+        
+        if not allowed_file(original_filename):
+            errors.append({
+                "filename": original_filename,
+                "error": "File type not allowed",
+                "allowed": sorted(ALLOWED_EXTENSIONS),
+            })
+            continue
+        
+        job_id = str(uuid.uuid4())
+        unique_id = str(uuid.uuid4())[:8]
+        filename = secure_filename(original_filename)
+        safe_filename = f"{job_id[:8]}_{unique_id}_{filename}"
+        file_path = UPLOADS_DIR / safe_filename
+        
+        try:
+            file.save(file_path)
+            file_size = file_path.stat().st_size if file_path.exists() else 0
+            
+            # Verify audio/video + get duration
+            import subprocess
+            probe = subprocess.run(
+                ["ffprobe", "-v", "quiet", "-show_format", "-show_streams", str(file_path)],
+                capture_output=True, text=True, timeout=30
+            )
+            if probe.returncode != 0:
+                file_path.unlink(missing_ok=True)
+                errors.append({"filename": original_filename, "error": "Invalid audio/video file"})
+                continue
+            
+            duration = get_media_duration(str(file_path))
+            
+            job_name = default_name or original_filename
+            
+            create_job_record(
+                job_id=job_id,
+                name=job_name,
+                filename=original_filename,
+                stored_path=str(file_path),
+                size=file_size,
+                duration=duration,
+                comments=comments,
+                language=language,
+                device=device,
+                compute_type=compute_type,
+                vad_filter=vad_filter,
+                whisper_model=model_size,
+                ollama_model=ollama_model,
+                use_ollama=use_ollama,
+                status="idle",
+                settings={
+                    "model": model_size,
+                    "ollama_model": ollama_model,
+                    "language": language,
+                    "device": device,
+                    "compute_type": compute_type,
+                    "vad_filter": vad_filter,
+                    "use_ollama": use_ollama,
+                    "comments": comments,
+                },
+            )
+            created_jobs.append(get_job_record(job_id))
+        except Exception as e:
+            file_path.unlink(missing_ok=True)
+            errors.append({"filename": original_filename, "error": str(e)})
+    
+    if not created_jobs and errors:
+        abort(400, "; ".join(f"{e['filename']}: {e['error']}" for e in errors))
+    
+    return jsonify({"jobs": created_jobs, "errors": errors})
+
+
+@app.route("/api/transcribe", methods=["POST"])
+def transcribe():
+    """API endpoint for audio transcription."""
+    try:
+        # Check if file was uploaded
+        if "file" not in request.files:
+            abort(400, "No file part in the request")
+        
+        file = request.files["file"]
+        if file.filename == "":
+            abort(400, "No file selected")
+        
+        if not allowed_file(file.filename):
+            abort(400, f"File type not allowed. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
+        
+        # Get form parameters
+        model_size = request.form.get("model", "large-v3")
+        language = request.form.get("language", None)
+        device = request.form.get("device", "cuda")
+        compute_type = request.form.get("compute_type", "int8")
+        vad_filter = request.form.get("vad_filter", "true").lower() == "true"
+        use_ollama = request.form.get("use_ollama", "false").lower() == "true"
+        ollama_model = request.form.get("ollama_model", "")
+        comments = request.form.get("comments", "")
+        job_name = (request.form.get("job_name") or request.form.get("name") or "").strip()
+        
+        # Normalize language: empty or "auto" means auto-detect
+        if language in (None, "", "auto"):
+            language = None
+        if device in (None, ""):
+            device = "cpu"
+        
+        # Register job + persistent record
+        job_id = request.form.get("job_id") or str(uuid.uuid4())
+        unique_id = str(uuid.uuid4())[:8]
+        
+        # Save uploaded file to persistent uploads directory
+        filename = secure_filename(file.filename)
+        original_filename = file.filename or filename
+        safe_filename = f"{job_id[:8]}_{unique_id}_{filename}"
+        file_path = UPLOADS_DIR / safe_filename
+        file.save(file_path)
+        
+        file_size = file_path.stat().st_size if file_path.exists() else 0
+        
+        # Ensure ffmpeg processes the file
+        # Verify it's a valid audio/video file
+        import subprocess
+        probe = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-show_format", "-show_streams", str(file_path)],
+            capture_output=True, text=True, timeout=30
+        )
+        if probe.returncode != 0:
+            file_path.unlink(missing_ok=True)
+            abort(400, "Invalid audio/video file")
+        
+        # Persistent job record
+        create_job_record(
+            job_id=job_id,
+            name=job_name,
+            filename=original_filename,
+            stored_path=str(file_path),
+            size=file_size,
+            comments=comments,
+            language=language or "auto",
+            device=device,
+            compute_type=compute_type,
+            vad_filter=vad_filter,
+            whisper_model=model_size,
+            ollama_model=ollama_model,
+            use_ollama=use_ollama,
+            settings={
+                "model": model_size,
+                "ollama_model": ollama_model,
+                "language": language or "auto",
+                "device": device,
+                "compute_type": compute_type,
+                "vad_filter": vad_filter,
+                "use_ollama": use_ollama,
+                "comments": comments,
+                "streaming": False,
+            },
+        )
+        
+        # Register active job for pause/stop control
+        with JOBS_LOCK:
+            JOBS[job_id] = {"state": "running", "stop": False, "created": time.time()}
+        
+        # Perform transcription
+        text = ""
+        try:
+            if use_ollama:
+                if not OLLAMA_AVAILABLE:
+                    raise RuntimeError("Ollama integration not available")
+                if not ollama_model:
+                    raise ValueError("Ollama model name required")
+                text = transcribe_with_ollama(
+                    str(file_path),
+                    ollama_model,
+                    language,
+                    comments=comments,
+                    job_id=job_id,
+                )
+            else:
+                text = transcribe_with_whisper(
+                    str(file_path),
+                    model_size=model_size,
+                    language=language,
+                    device=device,
+                    compute_type=compute_type,
+                    vad_filter=vad_filter,
+                    comments=comments,
+                    job_id=job_id,
+                )
+        except HTTPException as e:
+            error_msg = str(getattr(e, "description", None) or e)
+            update_job(
+                job_id,
+                status="failed",
+                error=error_msg,
+                finished_at=time.time(),
+            )
+            with JOBS_LOCK:
+                JOBS.pop(job_id, None)
+            raise
+        except Exception as e:
+            error_msg = str(e)
+            # Mark persistent job failed
+            update_job(
+                job_id,
+                status="failed",
+                error=error_msg,
+                finished_at=time.time(),
+            )
+            with JOBS_LOCK:
+                JOBS.pop(job_id, None)
+            abort(500, f"Transcription failed: {error_msg}")
+        
+        # Capture control state before removing job
+        with JOBS_LOCK:
+            stopped = bool(JOBS.get(job_id, {}).get("stop"))
+            JOBS.pop(job_id, None)
+        
+        # Update persistent record
+        update_job(
+            job_id,
+            status="stopped" if stopped else "completed",
+            result=text,
+            finished_at=time.time(),
+            stopped=stopped,
+        )
+        archive_transcription(job_id)
+        
+        # NOTE: original uploaded file kept in UPLOADS_DIR (not deleted)
+        
+        # Prepare response
+        response = {
+            "text": text,
+            "model": model_size if not use_ollama else ollama_model,
+            "device": device,
+            "language": language or "auto-detected",
+            "stopped": stopped,
+            "job_id": job_id,
+            "filename": original_filename,
+        }
+        
+        # If comments were provided, include them in the response
+        if comments:
+            response["comments"] = comments
+        
+        return jsonify(response)
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        app.logger.error(f"Transcription error: {str(e)}")
+        abort(500, str(e))
+
+
+@app.route("/api/transcribe_control", methods=["POST"])
+def transcribe_control():
+    """Pause, resume, or stop an active transcription job."""
+    data = request.get_json(silent=True) or request.form
+    job_id = (data.get("job_id") or "").strip()
+    action = (data.get("action") or "").strip().lower()
+    
+    if not job_id:
+        abort(400, "job_id required")
+    if action not in ("pause", "resume", "stop", "status"):
+        abort(400, f"Unsupported action: {action}")
+    
+    with JOBS_LOCK:
+        active = JOBS.get(job_id)
+        persistent = get_job_record(job_id)
+        
+        if active is None and persistent is None:
+            abort(404, f"Job not found: {job_id}")
+        
+        persistent_status = (persistent or {}).get("status", "idle")
+        job_active = active is not None or persistent_status in ("running", "paused", "stopping")
+        
+        if action == "pause":
+            if active is not None:
+                active["state"] = "paused"
+                update_job(job_id, status="paused")
+            elif persistent_status in ("running", "paused", "stopping"):
+                update_job(job_id, status="paused")
+            # else no-op on inactive job
+        elif action == "resume":
+            if active is not None:
+                active["state"] = "running"
+                update_job(job_id, status="running")
+            elif persistent_status in ("running", "paused", "stopping"):
+                update_job(job_id, status="running")
+            # else no-op on inactive job
+        elif action == "stop":
+            if active is not None:
+                active["stop"] = True
+                active["state"] = "running"   # wake up if paused
+                update_job(job_id, status="stopping")
+            elif persistent_status in ("running", "paused", "stopping"):
+                update_job(job_id, status="stopped", finished_at=time.time(), stopped=1)
+            # else no-op on inactive job
+        # status = read only
+        
+        current_state = (active or {}).get("state", persistent_status)
+        current_stop = bool((active or {}).get("stop", (persistent or {}).get("stopped", False)))
+    
+    return jsonify({
+        "job_id": job_id,
+        "action": action,
+        "state": current_state,
+        "stop": current_stop,
+    })
+
+
+@app.route("/api/jobs", methods=["GET"])
+def list_jobs():
+    """Return persistent job history (newest first)."""
+    limit = request.args.get("limit", 100)
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 100
+    
+    jobs = list_job_records(limit=limit)
+    # Trim huge result fields for list view; full result available in /api/jobs/<id>
+    for job in jobs:
+        result = job.get("result") or ""
+        job["result_preview"] = result[:200] + ("..." if len(result) > 200 else "")
+        job.pop("result", None)
+    return jsonify({"jobs": jobs})
+
+
+@app.route("/api/jobs/delete", methods=["POST", "DELETE"])
+def delete_jobs():
+    """Remove selected jobs from current list + delete original files.
+    
+    Transcription history is preserved in persistent transcription archive,
+    including records whose original file was removed. Returns JSON.
+    """
+    try:
+        if request.is_json:
+            payload = request.get_json(silent=True) or {}
+        else:
+            payload = request.form.to_dict() if request.form else {}
+        
+        job_ids = payload.get("job_ids") or payload.get("ids") or []
+        if isinstance(job_ids, str):
+            job_ids = [job_ids]
+        single_id = payload.get("job_id") or payload.get("id")
+        if single_id:
+            job_ids.append(single_id)
+        
+        job_ids = [str(j).strip() for j in job_ids if str(j).strip()]
+        if not job_ids:
+            abort(400, "No job ids provided")
+        
+        deleted = []
+        skipped = []
+        errors = []
+        
+        with JOBS_LOCK:
+            active_ids = set(JOBS.keys())
+        
+        for job_id in job_ids:
+            if job_id in active_ids:
+                # Try to stop active job before deletion
+                with JOBS_LOCK:
+                    if job_id in JOBS:
+                        JOBS[job_id]["stop"] = True
+                        JOBS[job_id]["state"] = "running"
+                skipped.append({"job_id": job_id, "reason": "job active; stop requested, retry after it finishes"})
+                continue
+            
+            job = get_job_record(job_id)
+            if job is None:
+                skipped.append({"job_id": job_id, "reason": "not found"})
+                continue
+            
+            # Save/keep transcription in archive BEFORE removing job + file
+            archive_transcription(job_id, source_deleted=True, file_deleted=True)
+            
+            # Remove original uploaded file
+            stored_path = job.get("stored_path") or ""
+            if stored_path:
+                try:
+                    p = Path(stored_path)
+                    if p.exists():
+                        p.unlink()
+                except Exception as e:
+                    errors.append({"job_id": job_id, "error": str(e)})
+            
+            with _db_connect() as conn:
+                conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+                # Mark archived transcription: original file no longer available
+                conn.execute(
+                    "UPDATE transcriptions SET file_deleted = 1, source_deleted = 1 WHERE id = ?",
+                    (job_id,),
+                )
+                conn.commit()
+            deleted.append(job_id)
+        
+        return jsonify({"deleted": deleted, "skipped": skipped, "errors": errors})
+    except HTTPException:
+        raise
+    except Exception as e:
+        app.logger.error(f"Delete jobs error: {str(e)}")
+        return jsonify({"error": str(e), "code": 500}), 500
+
+
+@app.route("/api/jobs/<job_id>", methods=["GET"])
+def get_job(job_id: str):
+    """Return full persistent job record."""
+    job = get_job_record(job_id)
+    if job is None:
+        abort(404, f"Job not found: {job_id}")
+    return jsonify(job)
+
+
+@app.route("/api/jobs/<job_id>/file", methods=["GET"])
+def get_job_file(job_id: str):
+    """Download original uploaded file for a job."""
+    job = get_job_record(job_id)
+    if job is None:
+        abort(404, f"Job not found: {job_id}")
+    
+    stored_path = job.get("stored_path") or ""
+    if not stored_path or not Path(stored_path).exists():
+        abort(404, "Original file not found on server")
+    
+    return send_file(
+        stored_path,
+        as_attachment=True,
+        download_name=job.get("filename") or Path(stored_path).name,
+    )
+
+
+@app.route("/api/transcribe_stream", methods=["POST"])
+def transcribe_stream():
+    """Streaming transcription using Server-Sent Events.
+    
+    Emits SSE events:
+      - segment: {"type": "segment", "text": ..., "start": ..., "end": ...}
+      - done:    {"type": "done", "text": full_text}
+      - error:   {"type": "error", "message": ...}
+    """
+    def sse(payload: Dict[str, Any]) -> str:
+        """Format a Server-Sent Event payload."""
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    
+    # ---- Validation (before streaming starts) ----
+    if "file" not in request.files:
+        abort(400, "No file part in the request")
+    
+    file = request.files["file"]
+    if file.filename == "":
+        abort(400, "No file selected")
+    
+    if not allowed_file(file.filename):
+        abort(400, f"File type not allowed. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
+    
+    # Parameters
+    model_size = request.form.get("model", "large-v3")
+    language = request.form.get("language", None)
+    device = request.form.get("device", "cpu")
+    compute_type = request.form.get("compute_type", "int8")
+    vad_filter = request.form.get("vad_filter", "true").lower() == "true"
+    comments = request.form.get("comments", "")
+    job_name = (request.form.get("job_name") or request.form.get("name") or "").strip()
+    
+    if language in (None, "", "auto"):
+        language = None
+    if device in (None, ""):
+        device = "cpu"
+    
+    # Job + persistent record
+    job_id = request.form.get("job_id") or str(uuid.uuid4())
+    unique_id = str(uuid.uuid4())[:8]
+    
+    # Save uploaded file to persistent uploads directory
+    filename = secure_filename(file.filename)
+    original_filename = file.filename or filename
+    safe_filename = f"{job_id[:8]}_{unique_id}_{filename}"
+    file_path = UPLOADS_DIR / safe_filename
+    file.save(file_path)
+    
+    file_size = file_path.stat().st_size if file_path.exists() else 0
+    
+    # Verify audio/video with ffprobe
+    import subprocess
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-show_format", "-show_streams", str(file_path)],
+            capture_output=True, text=True, timeout=30
+        )
+    except Exception as e:
+        file_path.unlink(missing_ok=True)
+        abort(400, f"Could not probe file: {e}")
+    
+    if probe.returncode != 0:
+        file_path.unlink(missing_ok=True)
+        abort(400, "Invalid audio/video file")
+    
+    # Persistent job record
+    create_job_record(
+        job_id=job_id,
+        name=job_name,
+        filename=original_filename,
+        stored_path=str(file_path),
+        size=file_size,
+        comments=comments,
+        language=language or "auto",
+        device=device,
+        compute_type=compute_type,
+        vad_filter=vad_filter,
+        whisper_model=model_size,
+        ollama_model="",
+        use_ollama=False,
+        settings={
+            "model": model_size,
+            "language": language or "auto",
+            "device": device,
+            "compute_type": compute_type,
+            "vad_filter": vad_filter,
+            "comments": comments,
+            "streaming": True,
+        },
+    )
+    
+    # Register active job for pause/stop
+    with JOBS_LOCK:
+        JOBS[job_id] = {"state": "running", "stop": False, "created": time.time()}
+    
+    # ---- Streaming generator ----
+    @stream_with_context
+    def generate():
+        full_parts = []
+        transcription_segments = []
+        try:
+            for seg in iter_whisper_segments(
+                str(file_path),
+                model_size=model_size,
+                language=language,
+                device=device,
+                compute_type=compute_type,
+                vad_filter=vad_filter,
+                comments=comments,
+                job_id=job_id,
+            ):
+                seg_text = seg.get("text") or ""
+                full_parts.append(seg_text)
+                transcription_segments.append(seg)
+                yield sse({
+                    "type": "segment",
+                    "text": seg_text,
+                    "start": seg.get("start"),
+                    "end": seg.get("end"),
+                })
+            
+            raw_full_text = "".join(full_parts)
+            # Speaker diarization + per-speaker rendering for final output
+            full_text = raw_full_text
+            try:
+                from speaker_diarization import format_segments_with_speakers
+                speaker_text = format_segments_with_speakers(str(file_path), transcription_segments)
+                if speaker_text:
+                    full_text = speaker_text
+            except Exception as diar_err:
+                app.logger.warning(f"Speaker diarization skipped: {diar_err}")
+            
+            with JOBS_LOCK:
+                stopped = bool(JOBS.get(job_id, {}).get("stop"))
+            
+            update_job(
+                job_id,
+                status="stopped" if stopped else "completed",
+                result=full_text,
+                finished_at=time.time(),
+                stopped=stopped,
+            )
+            archive_transcription(job_id)
+            yield sse({"type": "done", "text": full_text, "stopped": stopped, "job_id": job_id})
+        except Exception as e:
+            app.logger.error(f"Streaming transcription error: {str(e)}")
+            update_job(
+                job_id,
+                status="failed",
+                error=str(e),
+                finished_at=time.time(),
+            )
+            yield sse({"type": "error", "message": str(e), "job_id": job_id})
+        finally:
+            with JOBS_LOCK:
+                JOBS.pop(job_id, None)
+            # NOTE: original uploaded file kept in UPLOADS_DIR (not deleted)
+    
+    return Response(
+        generate(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@app.route("/api/jobs/<job_id>/rerun_stream", methods=["POST"])
+def rerun_job_stream(job_id: str):
+    """Restart a saved job with SSE streaming output (Whisper only)."""
+    job = get_job_record(job_id)
+    if job is None:
+        abort(404, f"Job not found: {job_id}")
+    
+    stored_path = job.get("stored_path") or ""
+    if not stored_path or not Path(stored_path).exists():
+        abort(404, "Original file not found on server")
+    
+    if request.is_json:
+        overrides = request.get_json(silent=True) or {}
+    else:
+        overrides = request.form.to_dict() if request.form else {}
+    if not isinstance(overrides, dict):
+        overrides = {}
+    
+    def pick(key, current, default=""):
+        if key in overrides and overrides[key] not in (None, ""):
+            return overrides[key]
+        if current not in (None, ""):
+            return current
+        return default
+    
+    name = pick("name", job.get("name") or job.get("filename"), job.get("filename") or "")
+    comments = overrides.get("comments", job.get("comments", "") or "") or ""
+    language = overrides.get("language", job.get("language") or "auto") or "auto"
+    if language in ("", "auto", "auto-detected"):
+        language = None
+    device = overrides.get("device", job.get("device") or "cpu") or "cpu"
+    compute_type = overrides.get("compute_type", job.get("compute_type") or "int8") or "int8"
+    
+    vad_filter = overrides.get("vad_filter", bool(job.get("vad_filter", 1)))
+    if isinstance(vad_filter, str):
+        vad_filter = vad_filter.lower() in ("1", "true", "yes", "on")
+    vad_filter = bool(vad_filter)
+    
+    model_size = overrides.get("model") or overrides.get("whisper_model") or job.get("whisper_model") or "large-v3"
+    
+    with JOBS_LOCK:
+        if job_id in JOBS:
+            abort(409, f"Job already running: {job_id}")
+        JOBS[job_id] = {"state": "running", "stop": False, "created": time.time()}
+    
+    update_job(
+        job_id,
+        name=name, status="running", result="", error="",
+        comments=comments, language=language or "auto", device=device,
+        compute_type=compute_type, vad_filter=vad_filter,
+        whisper_model=model_size, ollama_model="", use_ollama=False,
+        started_at=time.time(), finished_at=None, stopped=0,
+    )
+    
+    def sse(payload: Dict[str, Any]) -> str:
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    
+    @stream_with_context
+    def generate():
+        full_parts = []
+        transcription_segments = []
+        try:
+            for seg in iter_whisper_segments(
+                stored_path,
+                model_size=model_size,
+                language=language,
+                device=device,
+                compute_type=compute_type,
+                vad_filter=vad_filter,
+                comments=comments,
+                job_id=job_id,
+            ):
+                seg_text = seg.get("text") or ""
+                full_parts.append(seg_text)
+                transcription_segments.append(seg)
+                yield sse({
+                    "type": "segment",
+                    "text": seg_text,
+                    "start": seg.get("start"),
+                    "end": seg.get("end"),
+                })
+            
+            raw_full_text = "".join(full_parts)
+            # Speaker diarization + per-speaker rendering for final output
+            full_text = raw_full_text
+            try:
+                from speaker_diarization import format_segments_with_speakers
+                speaker_text = format_segments_with_speakers(stored_path, transcription_segments)
+                if speaker_text:
+                    full_text = speaker_text
+            except Exception as diar_err:
+                app.logger.warning(f"Speaker diarization skipped: {diar_err}")
+            
+            with JOBS_LOCK:
+                stopped = bool(JOBS.get(job_id, {}).get("stop"))
+            
+            update_job(
+                job_id,
+                status="stopped" if stopped else "completed",
+                result=full_text, finished_at=time.time(), stopped=stopped,
+            )
+            archive_transcription(job_id)
+            yield sse({"type": "done", "text": full_text, "stopped": stopped, "job_id": job_id})
+        except Exception as e:
+            app.logger.error(f"Rerun streaming error: {str(e)}")
+            update_job(job_id, status="failed", error=str(e), finished_at=time.time())
+            yield sse({"type": "error", "message": str(e), "job_id": job_id})
+        finally:
+            with JOBS_LOCK:
+                JOBS.pop(job_id, None)
+    
+    return Response(
+        generate(), mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )
+
+
+@app.route("/api/jobs/<job_id>/rerun", methods=["POST"])
+def rerun_job(job_id: str):
+    """Restart an existing job using its saved original file.
+    
+    Optional JSON/form overrides (same names as /api/transcribe fields):
+      name, comments, language, device, compute_type, vad_filter,
+      model / whisper_model, ollama_model, use_ollama
+    """
+    job = get_job_record(job_id)
+    if job is None:
+        abort(404, f"Job not found: {job_id}")
+    
+    stored_path = job.get("stored_path") or ""
+    if not stored_path or not Path(stored_path).exists():
+        abort(404, "Original file not found on server")
+    
+    # Collect overrides
+    if request.is_json:
+        overrides = request.get_json(silent=True) or {}
+    else:
+        overrides = request.form.to_dict() if request.form else {}
+    if not isinstance(overrides, dict):
+        overrides = {}
+    
+    def pick(key, current, default=""):
+        if key in overrides and overrides[key] not in (None, ""):
+            return overrides[key]
+        if current not in (None, ""):
+            return current
+        return default
+    
+    name = pick("name", job.get("name") or job.get("filename"), job.get("filename") or "")
+    comments = overrides.get("comments", job.get("comments", "") or "") or ""
+    language = overrides.get("language", job.get("language") or "auto") or "auto"
+    if language in ("", "auto", "auto-detected"):
+        language = None
+    device = overrides.get("device", job.get("device") or "cpu") or "cpu"
+    compute_type = overrides.get("compute_type", job.get("compute_type") or "int8") or "int8"
+    
+    vad_filter = overrides.get("vad_filter", bool(job.get("vad_filter", 1)))
+    if isinstance(vad_filter, str):
+        vad_filter = vad_filter.lower() in ("1", "true", "yes", "on")
+    vad_filter = bool(vad_filter)
+    
+    whisper_model = (
+        overrides.get("model")
+        or overrides.get("whisper_model")
+        or job.get("whisper_model")
+        or "large-v3"
+    )
+    ollama_model = overrides.get("ollama_model") or job.get("ollama_model") or ""
+    
+    use_ollama = overrides.get("use_ollama", bool(job.get("use_ollama", 0)))
+    if isinstance(use_ollama, str):
+        use_ollama = use_ollama.lower() in ("1", "true", "yes", "on")
+    use_ollama = bool(use_ollama)
+    
+    # Reject concurrent restart of same job
+    with JOBS_LOCK:
+        if job_id in JOBS:
+            abort(409, f"Job already running: {job_id}")
+        JOBS[job_id] = {"state": "running", "stop": False, "created": time.time()}
+    
+    settings = {
+        "model": whisper_model,
+        "ollama_model": ollama_model,
+        "language": language or "auto",
+        "device": device,
+        "compute_type": compute_type,
+        "vad_filter": vad_filter,
+        "use_ollama": use_ollama,
+        "comments": comments,
+        "rerun": True,
+    }
+    
+    update_job(
+        job_id,
+        name=name,
+        status="running",
+        result="",
+        error="",
+        comments=comments,
+        language=language or "auto",
+        device=device,
+        compute_type=compute_type,
+        vad_filter=vad_filter,
+        whisper_model=whisper_model,
+        ollama_model=ollama_model,
+        use_ollama=use_ollama,
+        started_at=time.time(),
+        finished_at=None,
+        stopped=0,
+        settings=settings,
+    )
+    
+    try:
+        if use_ollama:
+            if not OLLAMA_AVAILABLE:
+                raise RuntimeError("Ollama integration not available")
+            if not ollama_model:
+                raise ValueError("Ollama model name required")
+            text = transcribe_with_ollama(
+                stored_path,
+                ollama_model,
+                language,
+                comments=comments,
+                job_id=job_id,
+            )
+        else:
+            text = transcribe_with_whisper(
+                stored_path,
+                model_size=whisper_model,
+                language=language,
+                device=device,
+                compute_type=compute_type,
+                vad_filter=vad_filter,
+                comments=comments,
+                job_id=job_id,
+            )
+    except HTTPException:
+        with JOBS_LOCK:
+            JOBS.pop(job_id, None)
+        update_job(job_id, status="failed", error="Job interrupted", finished_at=time.time())
+        raise
+    except Exception as e:
+        error_msg = str(e)
+        with JOBS_LOCK:
+            JOBS.pop(job_id, None)
+        update_job(job_id, status="failed", error=error_msg, finished_at=time.time())
+        abort(500, f"Rerun failed: {error_msg}")
+    
+    with JOBS_LOCK:
+        stopped = bool(JOBS.get(job_id, {}).get("stop"))
+        JOBS.pop(job_id, None)
+    
+    update_job(
+        job_id,
+        status="stopped" if stopped else "completed",
+        result=text,
+        finished_at=time.time(),
+        stopped=stopped,
+    )
+    archive_transcription(job_id)
+    
+    return jsonify(get_job_record(job_id))
+
+
+@app.route("/api/jobs/<job_id>/settings", methods=["POST", "PATCH"])
+def update_job_settings(job_id: str):
+    """Save per-job settings (incl. comment + name) without restarting."""
+    job = get_job_record(job_id)
+    if job is None:
+        abort(404, f"Job not found: {job_id}")
+    
+    if request.is_json:
+        payload = request.get_json(silent=True) or {}
+    else:
+        payload = request.form.to_dict() if request.form else {}
+    
+    fields: Dict[str, Any] = {}
+    
+    if "name" in payload:
+        fields["name"] = (payload.get("name") or "").strip() or (job.get("filename") or "")
+    if "comments" in payload:
+        fields["comments"] = payload.get("comments") or ""
+    if "language" in payload:
+        fields["language"] = payload.get("language") or "auto"
+    if "device" in payload:
+        fields["device"] = payload.get("device") or "cpu"
+    if "compute_type" in payload:
+        fields["compute_type"] = payload.get("compute_type") or "int8"
+    if "vad_filter" in payload:
+        v = payload.get("vad_filter")
+        if isinstance(v, str):
+            v = v.lower() in ("1", "true", "yes", "on")
+        fields["vad_filter"] = bool(v)
+    if "model" in payload or "whisper_model" in payload:
+        fields["whisper_model"] = payload.get("model") or payload.get("whisper_model") or "large-v3"
+    if "ollama_model" in payload:
+        fields["ollama_model"] = payload.get("ollama_model") or ""
+    if "use_ollama" in payload:
+        v = payload.get("use_ollama")
+        if isinstance(v, str):
+            v = v.lower() in ("1", "true", "yes", "on")
+        fields["use_ollama"] = bool(v)
+    
+    if fields:
+        update_job(job_id, **fields)
+    
+    return jsonify(get_job_record(job_id))
+
+
+@app.route("/api/jobs/<job_id>/export", methods=["GET"])
+def export_job_result(job_id: str):
+    """Download transcription result as txt/docx/pdf."""
+    job = get_job_record(job_id)
+    if job is None:
+        abort(404, f"Job not found: {job_id}")
+    
+    text = job.get("result") or ""
+    if not text.strip():
+        abort(400, "No transcription result to export")
+    
+    format_type = (request.args.get("format", "txt") or "txt").lower()
+    if format_type == "doc":   # tolerate 'doc'
+        format_type = "docx"
+    if format_type not in ("txt", "docx", "pdf"):
+        abort(400, f"Unsupported export format: {format_type}")
+    
+    # Output filename base = job name or filename
+    raw_base = (job.get("name") or job.get("filename") or "transcription").strip()
+    base_name = secure_filename(raw_base.rsplit(".", 1)[0]) or "transcription"
+    
+    unique_id = str(uuid.uuid4())[:8]
+    output_path = TEMP_DIR / f"job_{job_id[:8]}_{unique_id}.{format_type}"
+    
+    if format_type == "txt":
+        export_to_txt(text, str(output_path))
+    elif format_type == "docx":
+        export_to_docx(text, str(output_path))
+    else:
+        export_to_pdf(text, str(output_path))
+    
+    mimetype = "text/plain" if format_type == "txt" else f"application/{format_type}"
+    return send_file(
+        str(output_path),
+        as_attachment=True,
+        download_name=f"{base_name}.{format_type}",
+        mimetype=mimetype,
+    )
+
+
+@app.route("/api/export", methods=["POST"])
+def export():
+    """API endpoint for exporting transcription to file."""
+    try:
+        data = request.get_json()
+        if not data or "text" not in data:
+            abort(400, "No text provided for export")
+        
+        text = data["text"]
+        format_type = data.get("format", "txt")  # txt, docx, pdf
+        comments = data.get("comments", "")
+        
+        # Add comments to text if provided
+        if comments:
+            text = f"Comments: {comments}\n\n---\n\n{text}"
+        
+        # Generate unique filename
+        unique_id = str(uuid.uuid4())[:8]
+        output_path = TEMP_DIR / f"transcription_{unique_id}.{format_type}"
+        
+        if format_type == "txt":
+            export_to_txt(text, str(output_path))
+        elif format_type == "docx":
+            export_to_docx(text, str(output_path))
+        elif format_type == "pdf":
+            export_to_pdf(text, str(output_path))
+        else:
+            abort(400, f"Unsupported export format: {format_type}")
+        
+        return send_file(
+            str(output_path),
+            as_attachment=True,
+            download_name=f"transcription_{unique_id}.{format_type}",
+            mimetype=f"application/{format_type}",
+        )
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        app.logger.error(f"Export error: {str(e)}")
+        abort(500, str(e))
+
+
+@app.route("/api/system", methods=["GET"])
+def system_status():
+    """System load + model + working status for footer."""
+    try:
+        import psutil
+        cpu_percent = psutil.cpu_percent(interval=0.05)
+        mem = psutil.virtual_memory()
+        ram_percent = mem.percent
+        ram_used_gb = mem.used / (1024 ** 3)
+        ram_total_gb = mem.total / (1024 ** 3)
+    except Exception:
+        try:
+            load1 = os.getloadavg()[0]
+        except Exception:
+            load1 = 0.0
+        cpu_percent = load1
+        ram_percent = 0
+        ram_used_gb = 0
+        ram_total_gb = 0
+    
+    # GPU status via nvidia-smi (if available)
+    gpu = None
+    try:
+        import subprocess
+        probe = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            parts = [p.strip() for p in probe.stdout.strip().splitlines()[0].split(",")]
+            if len(parts) >= 4:
+                gpu = {
+                    "name": parts[0],
+                    "memory_used_mb": float(parts[1] or 0),
+                    "memory_total_mb": float(parts[2] or 0),
+                    "utilization_percent": float(parts[3] or 0),
+                }
+    except Exception:
+        gpu = None
+    
+    with JOBS_LOCK:
+        active_jobs = list(JOBS.values())
+        active_count = len(active_jobs)
+        paused = sum(1 for j in active_jobs if j.get("state") == "paused")
+        running = active_count - paused
+    
+    # Determine current model
+    model_name = "large-v3"
+    try:
+        records = list_job_records(limit=1)
+        if records:
+            r = records[0]
+            model_name = (r.get("ollama_model") if r.get("use_ollama") else r.get("whisper_model")) or model_name
+    except Exception:
+        pass
+    
+    if running:
+        status = "в процессе"
+    elif paused:
+        status = "пауза"
+    else:
+        status = "готов к работе"
+    
+    return jsonify({
+        "status": status,
+        "model": model_name,
+        "active_jobs": active_count,
+        "running_jobs": running,
+        "paused_jobs": paused,
+        "cpu_percent": round(cpu_percent, 1),
+        "ram_percent": round(ram_percent, 1),
+        "ram_used_gb": round(ram_used_gb, 1),
+        "ram_total_gb": round(ram_total_gb, 1),
+        "gpu": gpu,
+    })
+
+
+@app.route("/api/transcriptions", methods=["GET"])
+def list_transcriptions():
+    """Return persistent transcription archive (all, incl. deleted original files)."""
+    limit = request.args.get("limit", 500)
+    try: limit = int(limit)
+    except (TypeError, ValueError): limit = 500
+    return jsonify({"transcriptions": list_transcription_records(limit=limit)})
+
+
+@app.route("/api/settings", methods=["GET"])
+def read_app_settings():
+    """Return app-wide default transcription settings."""
+    return jsonify({
+        "settings": get_app_defaults(),
+        "defaults": DEFAULT_SETTINGS,
+    })
+
+
+@app.route("/api/settings", methods=["POST", "PATCH"])
+def write_app_settings():
+    """Update app-wide default transcription settings."""
+    if request.is_json:
+        payload = request.get_json(silent=True) or {}
+    else:
+        payload = request.form.to_dict() if request.form else {}
+    if not isinstance(payload, dict):
+        payload = {}
+    # Accept nested {"settings": {...}}
+    if isinstance(payload.get("settings"), dict):
+        payload = payload["settings"]
+    saved = save_app_defaults(payload)
+    return jsonify({"settings": saved})
+
+
+@app.route("/api/models", methods=["GET"])
+def get_models():
+    """API endpoint to get available models."""
+    return jsonify({
+        "whisper_models": WHISPER_MODELS,
+        "ollama_models": get_ollama_models(),
+        "device": "cuda" if torch.cuda.is_available() else "cpu",
+    })
+
+
+@app.route("/api/health", methods=["GET"])
+def health():
+    """Health check endpoint."""
+    return jsonify({
+        "status": "ok",
+        "cuda_available": torch.cuda.is_available(),
+        "faster_whisper_version": faster_whisper.__version__,
+    })
+
+
+if __name__ == "__main__":
+    # Initialize Ollama models list
+    get_ollama_models()
+    # Run Flask app
+    app.run(
+        host=APP_HOST,
+        port=APP_PORT,
+        debug=False,
+        threaded=True,
+    )

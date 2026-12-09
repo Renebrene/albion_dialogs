@@ -1,0 +1,11 @@
+Flask>=3.0
+faster-whisper>=1.2
+ctranslate2>=4.9
+torch
+python-docx
+reportlab
+ollama
+psutil
+sherpa-onnx
+
+# System dependency (not pip): ffmpeg + ffprobe

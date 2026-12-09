@@ -1,0 +1,96 @@
+# АЛЬБИОН: Расшифровка диалогов
+
+**Audio transcription web application** — распознавание речи с помощью Whisper и Ollama.
+
+Russian UI. Persistent server-side job history. Pause / stop / restart. Settings per job. Export to TXT / DOCX / PDF. Multiple audio & video formats. Frontend + backend separated. CPU reliable; CUDA supported (auto-detects CUDA 12 cuBLAS, e.g. bundled with Ollama).
+
+## Run
+
+```bash
+cd albion_dialogs
+python3 app.py
+```
+
+Web interface: **http://localhost:5005** (also accessible on local network IP, port 5005)
+
+Dependencies (typical): `flask`, `faster-whisper`, `torch`, `python-docx`, `reportlab`, `ollama`, `ffmpeg`. Speech-to-text engine `faster-whisper`, audio decoding `ffmpeg`, optional Ollama server.
+
+## Features
+
+### Transcription
+- **Models**: faster-whisper `tiny`, `base`, `small`, `medium`, `large-v3`, `large-v3-turbo`
+- **Defaults**: `large-v3`, Russian language, `float32`, VAD on, results streamed in parts (SSE)
+- **Ollama**: local models list + two-stage pipeline (Whisper → Ollama cleanup/format); transcription + content understanding
+- **Settings**: language (auto/ru/en/es/de/fr), device CPU/CUDA, compute type int8/float16/float32, VAD, **comment for model**, job name
+- **Supported formats**: wav, mp3, m4a, flac, ogg, wma, avi, mp4, mov, mkv, webm, flv, wmv, 3gp
+
+### Jobs list (persistent)
+Server stores state in `data/albion_dialogs.db` (SQLite); uploaded files in `data/uploads/`. Survives page reloads and browser sessions. Restore settings across reloads.
+
+**Per job**:
+- name (custom name or original filename)
+- start / restart, pause, stop
+- **status dot**: red=error, orange blinking=in progress, orange solid=paused, green=done, gray=stopped/ready
+- **settings popup**: name, comment for model, engine, model, language, device, compute type, VAD; **save** or **save + restart**
+- **download**: TXT / DOCX / PDF
+- **preview**: under list for selected job
+- original uploaded file download
+- **restart**: re-run saved original file; re-do with changed settings + comments
+
+### Pause / stop
+- per-job + active controls
+- `POST /api/transcribe_control` `{job_id, action}` — `pause` | `resume` | `stop` | `status`
+- faster-whisper segments check pause/stop between chunks; partial transcription kept; `stopped` flag returned
+
+### API
+- `GET /`
+- `GET /api/health`
+- `GET /api/models`
+- `POST /api/transcribe` (multipart: file, model, language, device, compute_type, vad_filter, comments, job_name, job_id, use_ollama, ollama_model)
+- `POST /api/transcribe_stream` (SSE segment/done/error; `stopped`, `job_id`)
+- `POST /api/transcribe_control`
+- `POST /api/export` (JSON text → txt/docx/pdf; comments prepended)
+- `GET /api/jobs?limit=N`
+- `GET /api/jobs/<id>`
+- `GET /api/jobs/<id>/file`
+- `GET /api/jobs/<id>/export?format=txt|docx|pdf`
+- `POST /api/jobs/<id>/settings`
+- `POST /api/jobs/<id>/rerun`
+
+## Recommended models
+
+### Whisper
+- `large-v3` (int8 or float32; best accuracy incl. Russian; ~3GB VRAM int8)
+- `large-v3-turbo` (int8 ~1.6GB VRAM; 3-4x faster; slight quality tradeoff)
+- `medium` — good compromise for Russian
+- GTX 3060 12GB recommended
+
+### Ollama
+- `qwen3-vl:8b` — multimodal cleanup + formatting
+- `yandexgpt5-lite:8b` — Russian-focused
+- `lfm3-omni`, `lfm3-audio`, `mannix/whisper`, `nemotron3` — where supported by Ollama version
+
+## Notes
+- Comments for a job are saved per job in settings and passed to Whisper `initial_prompt`, Ollama context, on restart.
+- **Privacy**: files stay on your computer; nothing leaves your machine unless you choose remote Ollama models.
+- **CUDA**: app tries to locate `libcublas.so.12`, `libcublasLt.so.12`, `libcudart.so.12` (incl. `/usr/local/lib/ollama/cuda_v12`) and preload them; falls back to CPU when CUDA can't init.
+- **Project layout**: `app.py` backend, `templates/index.html` frontend, `static/`, `data/`, `README.md`.
+
+
+## Speaker diarization
+- **Per-speaker output**: completed/stopped result is rendered as `Спикер 1: ...`, `Спикер 2: ...`, contiguous blocks.
+- Uses **sherpa-onnx** diarization (no Hugging Face token); models are downloaded on first use into `models/diarization/`.
+- Diarization models are NOT committed; `models/` is gitignored. Falls back to raw transcription if diarization can't run.
+- Real-time streaming shows raw segments; final `done` result replaces it with speaker-separated transcript.
+
+## Jobs + persistence details
+- **Multiple uploads** at once; uploaded jobs are added to list; **auto-start** transcription per file.
+- Per-job name (default = original filename, editable); uploaded file name, upload date+time, size (MB), duration (m:ss).
+- **Pause/start** combined toggle + separate **stop**; per-job pause + stop + restart + re-do with changed settings + comment.
+- **Pause + stop**: partial transcription is output and saved; `stopped` flag; status `stopped`.
+- **Delete selected**: removes job + original file; transcription remains in persistent archive.
+- **Old transcriptions** (footer right): full transcription archive, incl. jobs whose original file was removed.
+- **Footer**: model, system load (CPU/RAM/GPU), status; **right**: old transcriptions + app defaults.
+- **App defaults** (footer settings): model type, model, language (`ru`), device (`cuda`), compute type (`float32`), VAD, streaming where supported, comment, name. Saved server-side `data/settings.json`.
+- **CUDA OOM recovery**: retry `cuda float32` → `cuda int8` → `cpu float32`, release Ollama GPU memory on OOM; last-resort CPU retry for streaming.
+- **CUDA 12** runtime libraries (incl. Ollama `cuda_v12`) are preloaded when available; otherwise CPU fallback.

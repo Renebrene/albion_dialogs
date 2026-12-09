@@ -1,0 +1,1246 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>АЛЬБИОН: Расшифровка диалогов</title>
+    <style>
+        :root {
+            --primary: #2c3e50;
+            --accent: #3498db;
+            --success: #27ae60;
+            --danger: #e74c3c;
+            --warning: #f39c12;
+            --light: #ecf0f1;
+            --muted: #95a5a6;
+        }
+
+        * { box-sizing: border-box; }
+
+        html, body {
+            height: 100%;
+            margin: 0;
+            overflow: hidden;
+            font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
+            background-color: #f5f6fa;
+            color: var(--primary);
+            line-height: 1.5;
+        }
+
+        button { font-family: inherit; }
+
+        /* ================= Layout ================= */
+        .app-shell {
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        /* ================= I. Header ================= */
+        .app-header {
+            flex: 0 0 auto;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 25px;
+            padding: 14px 25px;
+            background: white;
+            border-bottom: 1px solid #e3e6ea;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.04);
+            z-index: 10;
+        }
+
+        .header-left h1 {
+            margin: 0;
+            font-size: 22px;
+            color: var(--primary);
+        }
+        .header-left p {
+            margin: 4px 0 0;
+            font-size: 13px;
+            color: #666;
+        }
+
+        .header-right {
+            flex: 0 1 480px;
+            min-width: 260px;
+        }
+
+        .upload-panel {
+            border: 2px dashed var(--muted);
+            border-radius: 8px;
+            padding: 12px;
+            text-align: center;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            min-height: 76px;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            background: #fafbfc;
+        }
+        .upload-panel:hover { border-color: var(--accent); background: #f0f5ff; }
+        .upload-panel.dragover { border-color: var(--success); background: #e8f8f5; }
+        .upload-panel input { display: none; }
+        .upload-title { font-size: 13px; font-weight: 600; }
+        .upload-sub { font-size: 12px; color: #888; margin-top: 3px; }
+        .upload-file-list { font-size: 11px; color: var(--accent); margin-top: 4px; word-break: break-word; }
+
+        /* ================= Main ================= */
+        .app-main {
+            flex: 1 1 auto;
+            display: grid;
+            grid-template-rows: 1fr 1fr;
+            gap: 14px;
+            padding: 14px 25px;
+            min-height: 0;
+            overflow: hidden;
+        }
+
+        .jobs-module, .preview-module {
+            background: white;
+            border-radius: 8px;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.05);
+            padding: 15px;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .module-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 10px;
+            flex: 0 0 auto;
+            flex-wrap: wrap;
+        }
+        .module-toolbar h2, .module-toolbar h3 { margin: 0; font-size: 16px; }
+        .toolbar-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+        /* ================= II. Jobs list ================= */
+        .jobs-list {
+            flex: 1 1 auto;
+            min-height: 0;
+            overflow-y: auto;
+            border-top: 1px solid #eee;
+        }
+
+        .job-item {
+            display: grid;
+            grid-template-columns:
+                32px      /* num */
+                14px      /* status dot */
+                96px      /* start/stop/pause */
+                minmax(120px, 1fr)  /* name */
+                140px     /* upload date+time */
+                72px      /* size */
+                72px      /* duration */
+                36px      /* settings */
+                36px      /* save/download */
+                32px;     /* checkbox */
+            align-items: center;
+            gap: 8px;
+            padding: 8px 6px;
+            border-bottom: 1px solid #f0f0f0;
+            font-size: 12px;
+            cursor: pointer;
+        }
+        .job-item:hover { background: #f8fafc; }
+        .job-item.job-selected { background: #f0f5ff; }
+        .job-item.disabled { opacity: 0.6; }
+
+        .job-num { color: #888; text-align: right; font-variant-numeric: tabular-nums; }
+        .job-name { font-weight: 600; word-break: break-word; color: var(--primary); }
+        .job-date { color: #777; white-space: nowrap; font-size: 11px; }
+        .job-size, .job-duration { color: #777; white-space: nowrap; font-variant-numeric: tabular-nums; }
+        .job-duration { text-align: right; }
+
+        .job-controls { display: flex; gap: 4px; }
+        .job-controls button { padding: 3px 7px; font-size: 11px; }
+
+        /* Buttons */
+        .btn {
+            display: inline-block;
+            padding: 7px 14px;
+            border: none;
+            border-radius: 4px;
+            font-size: 13px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            background: var(--accent);
+            color: white;
+        }
+        .btn:hover { filter: brightness(1.05); }
+        .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .btn-primary { background: var(--accent); color: white; }
+        .btn-secondary { background: var(--muted); color: white; }
+        .btn-danger { background: var(--danger); color: white; }
+        .btn-success { background: var(--success); color: white; }
+        .btn-small { padding: 4px 9px; font-size: 12px; }
+        .icon-btn {
+            width: 30px; height: 28px;
+            padding: 0;
+            display: inline-flex; align-items: center; justify-content: center;
+            background: white; color: var(--primary);
+            border: 1px solid #d5dae0; border-radius: 4px; cursor: pointer;
+            font-size: 13px;
+        }
+        .icon-btn:hover { border-color: var(--accent); color: var(--accent); }
+        .icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+        /* Status dot */
+        .job-dot {
+            width: 12px; height: 12px; border-radius: 50%;
+            display: inline-block; flex-shrink: 0;
+            background: var(--muted);
+        }
+        .dot-error { background: var(--danger); }       /* red - error */
+        .dot-running {                                   /* orange blinking - in progress */
+            background: var(--warning);
+            animation: job-dot-blink 1s ease-in-out infinite;
+        }
+        .dot-paused { background: var(--warning); }      /* orange solid - paused */
+        .dot-done { background: var(--success); }        /* green - done */
+        .dot-idle { background: var(--muted); }          /* gray - stopped / ready */
+
+        @keyframes job-dot-blink {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.25; }
+        }
+
+        /* Download dropdown */
+        .job-download { position: relative; display: inline-block; }
+        .job-download-menu {
+            position: absolute; right: 0; top: 100%; z-index: 50;
+            background: white; border: 1px solid #ddd; border-radius: 6px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.12);
+            display: flex; flex-direction: column; min-width: 90px; margin-top: 4px;
+        }
+        .job-download-menu.hidden { display: none; }
+        .job-download-menu a {
+            padding: 7px 12px; font-size: 12px; color: var(--primary);
+            text-decoration: none; white-space: nowrap;
+        }
+        .job-download-menu a:hover { background: #f0f5ff; color: var(--accent); }
+
+        /* Checkbox column */
+        .job-checkbox-cell { text-align: right; }
+        .job-delete-check { transform: scale(1.15); cursor: pointer; }
+
+        /* ================= III. Preview ================= */
+        .preview-module { }
+        .preview-name { font-size: 12px; color: #666; margin-bottom: 8px; word-break: break-word; flex: 0 0 auto; }
+        .preview-text {
+            flex: 1 1 auto;
+            min-height: 0;
+            width: 100%;
+            border: 1px solid #e3e6ea;
+            border-radius: 6px;
+            padding: 10px;
+            font-size: 13px;
+            resize: none;
+            overflow-y: auto;
+            background: #fafbfc;
+        }
+        .status-msg {
+            padding: 8px 12px;
+            border-radius: 4px;
+            margin: 8px 0 0;
+            font-size: 12px;
+        }
+        .status-success { background-color: #e8f8f5; color: var(--success); border: 1px solid #c8e6c9; }
+        .status-error { background-color: #f8e8e8; color: var(--danger); border: 1px solid #f5c6cb; }
+        .status-info { background-color: #e3f2fd; color: var(--accent); border: 1px solid #bbdefb; }
+        .hidden { display: none !important; }
+
+        /* ================= IV. Sticky footer ================= */
+        .app-footer {
+            flex: 0 0 auto;
+            position: sticky;
+            bottom: 0;
+            left: 0; right: 0;
+            display: flex;
+            align-items: center;
+            gap: 24px;
+            padding: 8px 25px;
+            background: var(--primary);
+            color: #ecf0f1;
+            font-size: 12px;
+            z-index: 100;
+            white-space: nowrap;
+            overflow: hidden;
+        }
+        .app-footer .label { color: #95a5a6; }
+        .app-footer .footer-item { display: inline-flex; gap: 5px; align-items: center; }
+        .app-footer .footer-spacer { flex: 1; }
+        .app-footer .footer-actions { display: inline-flex; gap: 8px; align-items: center; }
+        .app-footer .btn-small { padding: 5px 10px; font-size: 11px; }
+
+        /* ================= Modal ================= */
+        .modal {
+            position: fixed; inset: 0; z-index: 1000;
+            display: flex; align-items: center; justify-content: center; padding: 20px;
+        }
+        .modal.hidden { display: none; }
+        .modal-backdrop { position: absolute; inset: 0; background: rgba(0,0,0,0.4); }
+        .modal-content {
+            position: relative; z-index: 1;
+            background: white; border-radius: 10px;
+            padding: 25px; width: 100%; max-width: 560px;
+            max-height: 90vh; overflow-y: auto;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+        }
+        .form-group { margin-bottom: 14px; }
+        .form-group label { display: block; margin-bottom: 5px; font-weight: 500; font-size: 13px; }
+        .form-group input, .form-group select, .form-group textarea {
+            width: 100%; padding: 8px 12px; border: 1px solid #ddd;
+            border-radius: 4px; font-size: 13px; background: white;
+        }
+        .form-group textarea { min-height: 70px; resize: vertical; }
+        .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+        .checkbox-wrapper input[type="checkbox"] { width: auto; margin-right: 8px; transform: scale(1.15); }
+        .checkbox-wrapper label { display: inline; font-weight: normal; margin-bottom: 0; }
+
+        @media (max-width: 1100px) {
+            .job-item { grid-template-columns: 28px 12px 90px 1fr 32px 32px 32px; }
+            .job-date, .job-size, .job-duration { display: none; }
+        }
+    </style>
+</head>
+<body>
+    <div class="app-shell">
+        <!-- ============ I. Header ============ -->
+        <header class="app-header">
+            <div class="header-left">
+                <h1>АЛЬБИОН: Расшифровка диалогов</h1>
+                <p>Распознавание речи с помощью нейросетей</p>
+            </div>
+            
+            <div class="header-right">
+                <div class="upload-panel" id="file-wrapper">
+                    <input type="file" id="file-input" accept="audio/*,video/*" multiple>
+                    <div class="upload-title">Загрузите аудио/видео файл</div>
+                    <div class="upload-sub">Перетащите файл или нажмите для загрузки</div>
+                    <div class="upload-file-list" id="file-name"></div>
+                </div>
+                <div class="status-msg status-info hidden" id="status-msg"></div>
+            </div>
+        </header>
+
+        <main class="app-main">
+            <!-- ============ II. Jobs list ============ -->
+            <section class="jobs-module" id="jobs-section">
+                <div class="module-toolbar">
+                    <h2>Список заданий</h2>
+                    <div class="toolbar-actions">
+                        <button class="btn btn-secondary btn-small" id="refresh-jobs">Обновить</button>
+                        <button class="btn btn-danger btn-small" id="delete-selected" disabled>Удалить выбранные</button>
+                    </div>
+                </div>
+                <div id="jobs-list" class="jobs-list"></div>
+            </section>
+
+            <!-- ============ III. Preview ============ -->
+            <section class="preview-module" id="preview-section">
+                <div class="module-toolbar">
+                    <h3 id="job-preview-title">Результат расшифровки</h3>
+                </div>
+                <div id="job-preview-name" class="preview-name"></div>
+                <textarea id="job-preview-result" class="preview-text" readonly placeholder="Результат появится здесь... или в реальном времени"></textarea>
+            </section>
+        </main>
+
+        <!-- ============ IV. Sticky footer ============ -->
+        <footer class="app-footer sticky-footer" id="app-footer">
+            <span class="footer-item"><span class="label">Модель:</span> <span id="footer-model">large-v3</span></span>
+            <span class="footer-item"><span class="label">Загрузка системы:</span> <span id="footer-load">CPU 0% · RAM 0% · GPU —</span></span>
+            <span class="footer-item"><span class="label">Статус работы:</span> <span id="footer-status">готов к работе</span></span>
+            <span class="footer-spacer"></span>
+            <div class="footer-actions">
+                <button class="btn-small btn-secondary" id="old-transcriptions" type="button">Старые расшифровки</button>
+                <button class="btn-small btn-secondary" id="app-settings" type="button">Настройки</button>
+            </div>
+        </footer>
+    </div>
+
+    <!-- Per-job settings popup -->
+    <div id="job-settings-modal" class="modal hidden">
+        <div class="modal-backdrop"></div>
+        <div class="modal-content">
+            <h3 style="margin-top:0;">Настройки задания</h3>
+            
+            <div class="form-group">
+                <label>Название задания</label>
+                <input type="text" id="job-setting-name" placeholder="Имя файла, если не задано">
+            </div>
+            
+            <div class="form-group textarea-wrapper">
+                <label>Комментарий для модели</label>
+                <textarea id="job-setting-comments" placeholder="Добавьте комментарии или заметки об аудио, спикерах, контексте и т.д."></textarea>
+            </div>
+            
+            <div class="form-group select-wrapper">
+                <label>Тип модели</label>
+                <select id="job-setting-model-type">
+                    <option value="whisper">Whisper</option>
+                    <option value="ollama">Ollama</option>
+                </select>
+            </div>
+            
+            <div class="form-group select-wrapper" id="job-setting-whisper-wrapper">
+                <label>Модель Whisper</label>
+                <select id="job-setting-whisper-model">
+                    {% for m in whisper_models %}
+                    <option value="{{ m }}" {% if m == 'large-v3' %}selected{% endif %}>{{ m }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            
+            <div class="form-group select-wrapper hidden" id="job-setting-ollama-wrapper">
+                <label>Модель Ollama</label>
+                <select id="job-setting-ollama-model">
+                    {% if ollama_models %}
+                    {% for m in ollama_models %}
+                    <option value="{{ m }}">{{ m }}</option>
+                    {% endfor %}
+                    {% else %}
+                    <option value="" disabled>Нет доступных моделей</option>
+                    {% endif %}
+                </select>
+            </div>
+            
+            <div class="form-row">
+                <div class="form-group select-wrapper">
+                    <label>Язык</label>
+                    <select id="job-setting-language">
+                        <option value="auto">Авто-детект</option>
+                        <option value="ru" selected>Русский (ru)</option>
+                        <option value="en">English (en)</option>
+                        <option value="es">Испанский (es)</option>
+                        <option value="de">Немецкий (de)</option>
+                        <option value="fr">Французский (fr)</option>
+                    </select>
+                </div>
+                <div class="form-group select-wrapper">
+                    <label>Устройство</label>
+                    <select id="job-setting-device">
+                        <option value="cuda" selected>CUDA (GPU)</option>
+                        <option value="cpu">CPU</option>
+                    </select>
+                </div>
+                <div class="form-group select-wrapper">
+                    <label>Тип вычислений</label>
+                    <select id="job-setting-compute-type">
+                        <option value="int8">int8 (быстрее)</option>
+                        <option value="float16">float16</option>
+                        <option value="float32" selected>float32 (точнее)</option>
+                    </select>
+                </div>
+            </div>
+            
+            <div class="form-group checkbox-wrapper">
+                <input type="checkbox" id="job-setting-vad" checked>
+                <label for="job-setting-vad">VAD (фильтр шума/пауз)</label>
+            </div>
+            
+            <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:20px;flex-wrap:wrap;">
+                <button class="btn btn-secondary" id="job-setting-cancel" type="button">Отмена</button>
+                <button class="btn btn-secondary" id="job-setting-save" type="button">Сохранить</button>
+                <button class="btn btn-primary" id="job-setting-rerun" type="button">Перезапустить с настройками</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Old transcriptions archive (all, incl. deleted original files) -->
+    <div id="old-transcriptions-modal" class="modal hidden">
+        <div class="modal-backdrop"></div>
+        <div class="modal-content" style="max-width:760px;">
+            <h3 style="margin-top:0;">Старые расшифровки</h3>
+            <p style="font-size:12px;color:#666;margin-top:0;">Все расшифровки, включая задания с удалёнными файлами.</p>
+            <div style="display:flex;justify-content:flex-end;margin-bottom:10px;">
+                <button class="btn btn-secondary btn-small" id="old-transcriptions-refresh" type="button">Обновить</button>
+            </div>
+            <div id="old-transcriptions-list" style="max-height:60vh;overflow-y:auto;"></div>
+            <div style="display:flex;justify-content:flex-end;margin-top:15px;">
+                <button class="btn btn-secondary" id="old-transcriptions-close" type="button">Закрыть</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- App-wide default settings -->
+    <div id="app-settings-modal" class="modal hidden">
+        <div class="modal-backdrop"></div>
+        <div class="modal-content" style="max-width:560px;">
+            <h3 style="margin-top:0;">Настройки по умолчанию</h3>
+            
+            <div class="form-group">
+                <label>Название задания (необязательно)</label>
+                <input type="text" id="app-setting-name" placeholder="Имя файла, если не задано">
+            </div>
+            
+            <div class="form-group textarea-wrapper">
+                <label>Комментарий для модели</label>
+                <textarea id="app-setting-comments" placeholder="Комментарий по умолчанию"></textarea>
+            </div>
+            
+            <div class="form-group select-wrapper">
+                <label>Тип модели</label>
+                <select id="app-setting-model-type">
+                    <option value="whisper">Whisper</option>
+                    <option value="ollama">Ollama</option>
+                </select>
+            </div>
+            
+            <div class="form-group select-wrapper" id="app-setting-whisper-wrapper">
+                <label>Модель Whisper</label>
+                <select id="app-setting-whisper-model"></select>
+            </div>
+            
+            <div class="form-group select-wrapper hidden" id="app-setting-ollama-wrapper">
+                <label>Модель Ollama</label>
+                <select id="app-setting-ollama-model"></select>
+            </div>
+            
+            <div class="form-row">
+                <div class="form-group select-wrapper">
+                    <label>Язык</label>
+                    <select id="app-setting-language">
+                        <option value="auto">Авто-детект</option>
+                        <option value="ru">Русский (ru)</option>
+                        <option value="en">English (en)</option>
+                        <option value="es">Испанский (es)</option>
+                        <option value="de">Немецкий (de)</option>
+                        <option value="fr">Французский (fr)</option>
+                    </select>
+                </div>
+                <div class="form-group select-wrapper">
+                    <label>Устройство</label>
+                    <select id="app-setting-device">
+                        <option value="cuda">CUDA (GPU)</option>
+                        <option value="cpu">CPU</option>
+                    </select>
+                </div>
+                <div class="form-group select-wrapper">
+                    <label>Тип вычислений</label>
+                    <select id="app-setting-compute-type">
+                        <option value="int8">int8 (быстрее)</option>
+                        <option value="float16">float16</option>
+                        <option value="float32">float32 (точнее)</option>
+                    </select>
+                </div>
+            </div>
+            
+            <div class="form-group checkbox-wrapper">
+                <input type="checkbox" id="app-setting-vad" checked>
+                <label for="app-setting-vad">VAD (фильтр шума/пауз)</label>
+            </div>
+            
+            <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:20px;flex-wrap:wrap;">
+                <button class="btn btn-secondary" id="app-setting-cancel" type="button">Отмена</button>
+                <button class="btn btn-primary" id="app-setting-save" type="button">Сохранить по умолчанию</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // ---------- DOM ----------
+        const fileInput = document.getElementById('file-input');
+        const fileWrapper = document.getElementById('file-wrapper');
+        const fileNameDisplay = document.getElementById('file-name');
+        const statusMsg = document.getElementById('status-msg');
+        const jobsList = document.getElementById('jobs-list');
+        const refreshJobsBtn = document.getElementById('refresh-jobs');
+        const deleteSelectedBtn = document.getElementById('delete-selected');
+        const resultText = document.getElementById('job-preview-result');
+        const previewName = document.getElementById('job-preview-name');
+        const previewTitle = document.getElementById('job-preview-title');
+        const footerModel = document.getElementById('footer-model');
+        const footerLoad = document.getElementById('footer-load');
+        const footerStatus = document.getElementById('footer-status');
+
+        // ---------- State ----------
+        let jobs = [];
+        let selectedJobId = null;
+        let selectedForDelete = new Set();
+        let settingsJobId = null;
+        let availableModels = { whisper_models: [], ollama_models: [] };
+        let currentJobId = null;
+        let isPaused = false;
+
+        // ---------- Helpers ----------
+        function escapeHtml(str) {
+            const div = document.createElement('div');
+            div.textContent = str == null ? '' : String(str);
+            return div.innerHTML;
+        }
+
+        async function readJsonResponse(resp) {
+            const text = await resp.text();
+            try { return JSON.parse(text); }
+            catch (e) {
+                const snippet = (text || '').replace(/\s+/g, ' ').slice(0, 300);
+                throw new Error(`Server returned non-JSON response (${resp.status} ${resp.statusText}): ${snippet}`);
+            }
+        }
+
+        function showStatus(message, type = 'info') {
+            if (!statusMsg) return;
+            statusMsg.classList.remove('hidden');
+            statusMsg.textContent = message;
+            const cls = { success: 'status-success', error: 'status-error', info: 'status-info' };
+            statusMsg.className = `status-msg ${cls[type] || cls.info}`;
+        }
+        function hideStatus() { if (statusMsg) statusMsg.classList.add('hidden'); }
+
+        function formatJobDate(ts) {
+            if (!ts) return '';
+            return new Date(Number(ts) * 1000).toLocaleString();
+        }
+        function formatSizeMb(bytes) { return (Number(bytes || 0) / (1024 * 1024)).toFixed(2); }
+        function formatDuration(sec) {
+            sec = Math.round(Number(sec || 0));
+            if (!sec || sec < 0) return '0:00';
+            const m = Math.floor(sec / 60);
+            const s = String(sec % 60).padStart(2, '0');
+            return `${m}:${s}`;
+        }
+
+        function statusLabel(status) {
+            const labels = {
+                'running': 'в процессе', 'paused': 'пауза', 'completed': 'готово',
+                'failed': 'ошибка', 'stopped': 'остановлено', 'stopping': 'остановка',
+                'uploaded': 'готов к работе', 'idle': 'готов к работе', 'uploaded': 'готов к работе',
+            };
+            return labels[status] || status || 'готов к работе';
+        }
+        function dotClass(status) {
+            switch (status) {
+                case 'failed': return 'dot-error';
+                case 'running': case 'stopping': return 'dot-running';
+                case 'paused': return 'dot-paused';
+                case 'completed': return 'dot-done';
+                case 'stopped': case 'uploaded': case 'idle':
+                default: return 'dot-idle';
+            }
+        }
+
+        // ---------- Models ----------
+        // ---------- Old transcriptions archive ----------
+        async function renderOldTranscriptions() {
+            const list = document.getElementById('old-transcriptions-list');
+            if (!list) return;
+            list.innerHTML = '<p style="color:#888;font-size:12px;">Загрузка...</p>';
+            
+            try {
+                const resp = await fetch('/api/transcriptions?limit=1000');
+                const data = await resp.json();
+                const items = data.transcriptions || [];
+                
+                if (!items.length) {
+                    list.innerHTML = '<p style="color:#888;font-size:12px;margin:0;">Нет сохранённых расшифровок</p>';
+                    return;
+                }
+                
+                list.innerHTML = items.map(t => {
+                    const id = escapeHtml(t.id);
+                    const name = escapeHtml(t.name || t.filename || 'без имени');
+                    const created = escapeHtml(formatJobDate(t.created_at));
+                    const model = escapeHtml(t.model || '');
+                    const status = escapeHtml(statusLabel(t.status || ''));
+                    const result = t.result || '';
+                    const preview = escapeHtml(result.substring(0, 300));
+                    const fileDeleted = t.file_deleted ? ' · файл удалён' : '';
+                    const sourceDeleted = t.source_deleted ? ' · задание удалено' : '';
+                    
+                    return `<div class="job-item" style="grid-template-columns:1fr;" data-transcription-id="${id}">
+                        <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap;">
+                            <div class="job-name">${name}</div>
+                            <button class="btn-small btn-primary old-transcription-open" data-transcription-id="${id}">Открыть</button>
+                        </div>
+                        <div class="job-meta">${created} · ${status}${model ? ' · ' + model : ''}${fileDeleted}${sourceDeleted}</div>
+                        ${preview ? `<div class="job-preview">${preview}${result.length > 300 ? '...' : ''}</div>` : ''}
+                    </div>`;
+                }).join('');
+                
+                // Click open
+                list.querySelectorAll('.old-transcription-open').forEach(btn => {
+                    btn.addEventListener('click', async function() {
+                        const tid = btn.dataset.transcriptionId;
+                        // render into main preview; result + name
+                        renderResult('');
+                        renderPreview({ id: tid, result: '' });
+                        // fetch full archive record - it already has result; find in list
+                        const full = items.find(x => x.id === tid);
+                        if (full) renderPreview({ id: full.id, name: full.name, filename: full.filename, result: full.result });
+                        document.getElementById('old-transcriptions-modal')?.classList.add('hidden');
+                    });
+                });
+            } catch (err) { list.innerHTML = `<p style="color:#e74c3c;">${escapeHtml(err.message)}</p>`; }
+        }
+
+        async function openOldTranscriptions() {
+            document.getElementById('old-transcriptions-modal')?.classList.remove('hidden');
+            await renderOldTranscriptions();
+        }
+
+        // ---------- App-wide defaults ----------
+        function fillSelectOptions(selectId, options, currentValue) {
+            const sel = document.getElementById(selectId);
+            if (!sel) return;
+            const opts = (options || []).filter(v => v != null);
+            if (!opts.length) { sel.innerHTML = '<option value="" disabled>Нет доступных моделей</option>'; return; }
+            sel.innerHTML = opts.map(v => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join('');
+            if (currentValue && opts.includes(currentValue)) sel.value = currentValue;
+        }
+
+        function updateAppSettingsModelVisibility() {
+            const type = document.getElementById('app-setting-model-type')?.value || 'whisper';
+            document.getElementById('app-setting-whisper-wrapper')?.classList.toggle('hidden', type !== 'whisper');
+            document.getElementById('app-setting-ollama-wrapper')?.classList.toggle('hidden', type !== 'ollama');
+        }
+
+        async function openAppSettings() {
+            try {
+                const resp = await fetch('/api/settings');
+                const data = await resp.json();
+                const s = data.settings || {};
+                
+                const whisperModels = availableModels.whisper_models || [];
+                const ollamaModels = availableModels.ollama_models || [];
+                
+                setVal('app-setting-name', s.name || '');
+                setVal('app-setting-comments', s.comments || '');
+                setVal('app-setting-model-type', s.model_type || 'whisper');
+                setVal('app-setting-language', s.language || 'ru');
+                setVal('app-setting-device', s.device || 'cuda');
+                setVal('app-setting-compute-type', s.compute_type || 'float32');
+                setChecked('app-setting-vad', s.vad_filter !== false);
+                
+                fillSelectOptions('app-setting-whisper-model', whisperModels, s.model || 'large-v3');
+                fillSelectOptions('app-setting-ollama-model', ollamaModels, s.ollama_model || '');
+                
+                updateAppSettingsModelVisibility();
+                document.getElementById('app-settings-modal')?.classList.remove('hidden');
+            } catch (err) { showStatus(`Ошибка настроек: ${err.message}`, 'error'); }
+        }
+
+        function closeAppSettings() { document.getElementById('app-settings-modal')?.classList.add('hidden'); }
+
+        async function saveAppSettings() {
+            const payload = {
+                name: (getVal('app-setting-name') || '').trim(),
+                comments: getVal('app-setting-comments') || '',
+                model_type: getVal('app-setting-model-type') || 'whisper',
+                model: getVal('app-setting-whisper-model') || 'large-v3',
+                whisper_model: getVal('app-setting-whisper-model') || 'large-v3',
+                ollama_model: getVal('app-setting-ollama-model') || '',
+                language: getVal('app-setting-language') || 'ru',
+                device: getVal('app-setting-device') || 'cuda',
+                compute_type: getVal('app-setting-compute-type') || 'float32',
+                vad_filter: !!document.getElementById('app-setting-vad')?.checked,
+            };
+            
+            try {
+                const resp = await fetch('/api/settings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (resp.ok) { showStatus('Настройки по умолчанию сохранены', 'success'); closeAppSettings(); }
+                else { let m='Ошибка'; try{const d=await resp.json();m=d.error||d.description||m;}catch(_){} showStatus(m,'error'); }
+            } catch (err) { showStatus(`Ошибка сохранения: ${err.message}`, 'error'); }
+        }
+
+        async function loadModels() {
+            try {
+                const response = await fetch('/api/models');
+                const data = await response.json();
+                availableModels = data;
+                // Populate Ollama select if empty
+                const ollamaSel = document.getElementById('job-setting-ollama-model');
+                const models = data.ollama_models || [];
+                if (ollamaSel && models.length && !document.querySelector('#job-setting-ollama-model option:not([value=""])')) {
+                    // leave Jinja-rendered options; nothing
+                } else if (ollamaSel && models.length) {
+                    // refresh options
+                    ollamaSel.innerHTML = models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
+                }
+            } catch (err) { console.error('loadModels error:', err); }
+        }
+
+        // ---------- Jobs list ----------
+        async function loadJobs() {
+            try {
+                const response = await fetch('/api/jobs?limit=500');
+                const data = await response.json();
+                jobs = data.jobs || [];
+                renderJobs();
+            } catch (err) { console.error('loadJobs error:', err); }
+        }
+
+        function renderJobs() {
+            if (!jobsList) return;
+            
+            if (!jobs.length) {
+                jobsList.innerHTML = '<p style="color:#888;font-size:12px;padding:12px;margin:0;">Нет заданий. Загрузите аудио/видео файл.</p>';
+                updateDeleteSelectedState();
+                return;
+            }
+            
+            jobsList.innerHTML = jobs.map((job, idx) => {
+                const id = escapeHtml(job.id);
+                const name = escapeHtml(job.name || job.filename || 'без имени');
+                const status = job.status || 'idle';
+                const statusText = escapeHtml(statusLabel(status));
+                const running = status === 'running' || status === 'stopping';
+                const paused = status === 'paused';
+                const active = running || paused;
+                const hasResult = !!job.result_preview;
+                const checked = selectedForDelete.has(job.id) ? 'checked' : '';
+                const selectedClass = job.id === selectedJobId ? 'job-selected' : '';
+                
+                return `<div class="job-item ${selectedClass}" data-job-id="${id}">
+                    <span class="job-num">${idx + 1}</span>
+                    <span class="job-dot ${dotClass(status)}" title="${statusText}" aria-label="${statusText}"></span>
+                    <div class="job-controls">
+                        <button class="icon-btn job-pause-start" data-job-id="${id}"
+                            title="${paused ? 'Продолжить' : active ? 'Пауза' : 'Старт / перезапуск'}"
+                            data-mode="${paused ? 'paused' : active ? 'running' : 'idle'}">${paused ? '▶' : active ? '⏸' : '▶'}</button>
+                        <button class="icon-btn job-stop" data-job-id="${id}" title="Стоп" ${active ? '' : 'disabled'}>⏹</button>
+                    </div>
+                    <div class="job-name job-select" data-job-id="${id}" title="${escapeHtml(job.filename || '')}">${name}</div>
+                    <span class="job-date">${escapeHtml(formatJobDate(job.created_at))}</span>
+                    <span class="job-size">${formatSizeMb(job.size)} Мб</span>
+                    <span class="job-duration">${formatDuration(job.duration)}</span>
+                    <button class="icon-btn job-settings" data-job-id="${id}" title="Настройки">⚙</button>
+                    <div class="job-download">
+                        <button class="icon-btn job-download-toggle" data-job-id="${id}" title="Сохранение" ${hasResult ? '' : 'disabled'}>💾</button>
+                        <div class="job-download-menu hidden">
+                            <a href="/api/jobs/${id}/export?format=txt" download>TXT</a>
+                            <a href="/api/jobs/${id}/export?format=docx" download>DOCX</a>
+                            <a href="/api/jobs/${id}/export?format=pdf" download>PDF</a>
+                        </div>
+                    </div>
+                    <span class="job-checkbox-cell"><input type="checkbox" class="job-delete-check" data-job-id="${id}" ${checked}></span>
+                </div>`;
+            }).join('');
+            
+            updateDeleteSelectedState();
+        }
+
+        function updateDeleteSelectedState() {
+            if (deleteSelectedBtn) deleteSelectedBtn.disabled = selectedForDelete.size === 0;
+        }
+
+        // ---------- Preview ----------
+        function renderResult(text) { if (resultText) resultText.value = text || ''; }
+
+        function renderPreview(job) {
+            if (resultText) resultText.value = (job && (job.result || job.result_preview)) || '';
+            if (previewName) {
+                if (job) {
+                    const name = job.name || job.filename || '';
+                    const file = job.filename && job.name && job.name !== job.filename ? ` (файл: ${job.filename})` : '';
+                    previewName.textContent = name + file;
+                } else previewName.textContent = '';
+            }
+            if (previewTitle) previewTitle.textContent = 'Результат расшифровки';
+        }
+
+        async function selectJob(jobId) {
+            selectedJobId = jobId;
+            try {
+                const response = await fetch(`/api/jobs/${jobId}`);
+                if (response.ok) renderPreview(await response.json());
+            } catch (_) {}
+            renderJobs();
+        }
+
+        async function openJob(jobId) { return selectJob(jobId); }
+
+        // ---------- Controls ----------
+        async function sendControlFor(jobId, action) {
+            if (!jobId) return;
+            try {
+                const resp = await fetch('/api/transcribe_control', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ job_id: jobId, action })
+                });
+                if (!resp.ok) {
+                    let msg = `Ошибка управления (${resp.status})`;
+                    try { const d = await resp.json(); msg = d.error || d.description || msg; } catch (_) {}
+                    showStatus(msg, 'error');
+                }
+            } catch (err) { showStatus(`Ошибка управления: ${err.message}`, 'error'); }
+        }
+
+        // ---------- SSE helper for streaming restart ----------
+        async function readSSE(resp, onEvent) {
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                let sepIdx;
+                while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+                    const rawEvent = buffer.slice(0, sepIdx);
+                    buffer = buffer.slice(sepIdx + 2);
+                    for (const line of rawEvent.split('\n')) {
+                        if (!line.startsWith('data:')) continue;
+                        const payload = line.slice(5).trim();
+                        if (!payload) continue;
+                        let event; try { event = JSON.parse(payload); } catch (_) { continue; }
+                        await onEvent(event);
+                    }
+                }
+            }
+            buffer += decoder.decode();
+        }
+
+        async function restartJobStreaming(jobId, overrides = {}) {
+            selectedJobId = jobId;
+            resultText.value = '';
+            if (previewName) previewName.textContent = jobs.find(j => j.id === jobId)?.name || '';
+            
+            const resp = await fetch(`/api/jobs/${jobId}/rerun_stream`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(overrides)
+            });
+            
+            if (!resp.ok) {
+                let msg = `Ошибка (${resp.status})`;
+                try { const d = await resp.json(); msg = d.error || d.description || msg; } catch (_) {}
+                showStatus(msg, 'error');
+                return;
+            }
+            if (!resp.body) { showStatus('Streaming не поддерживается', 'error'); return; }
+            
+            let fullText = '';
+            await readSSE(resp, async (event) => {
+                if (event.type === 'segment') {
+                    fullText += event.text || '';
+                    if (resultText) resultText.value = fullText;
+                } else if (event.type === 'done') {
+                    fullText = event.text || fullText;
+                    if (resultText) resultText.value = fullText;
+                    if (event.stopped) showStatus('Расшифровка остановлена', 'info');
+                } else if (event.type === 'error') {
+                    const message = event.message || 'Ошибка расшифровки';
+                    // Last resort: retry on CPU if CUDA ran out of memory
+                    const oom = /out of memory|cuda failed with error out of memory|cublas_status_alloc_failed/i.test(message);
+                    if (oom && (overrides.device || 'cuda') !== 'cpu') {
+                        showStatus('CUDA: недостаточно памяти. Повтор на CPU...', 'info');
+                        fullText = '';
+                        if (resultText) resultText.value = '';
+                        return await restartJobStreaming(jobId, { ...overrides, device: 'cpu', compute_type: 'float32' });
+                    }
+                    showStatus(message, 'error');
+                }
+            });
+        }
+
+        async function restartJob(jobId, overrides = {}) {
+            currentJobId = jobId;
+            let job = null;
+            try {
+                const r = await fetch(`/api/jobs/${jobId}`);
+                if (r.ok) job = await r.json();
+            } catch (_) {}
+            
+            selectedJobId = jobId;
+            renderResult('');
+            
+            try {
+                if (job && job.use_ollama) {
+                    // Ollama mode - synchronous rerun
+                    const resp = await fetch(`/api/jobs/${jobId}/rerun`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(overrides)
+                    });
+                    let data = null; try { data = await resp.json(); } catch (_) {}
+                    if (resp.ok) { renderPreview(data || { id: jobId }); showStatus('Задание перезапущено', 'success'); }
+                    else showStatus((data && (data.error || data.description)) || 'Не удалось перезапустить', 'error');
+                } else {
+                    await restartJobStreaming(jobId, overrides);
+                }
+            } catch (err) { showStatus(`Ошибка перезапуска: ${err.message}`, 'error'); }
+            
+            await loadJobs();
+            currentJobId = null;
+        }
+
+        // ---------- Delete selected ----------
+        async function deleteSelectedJobs() {
+            const ids = Array.from(selectedForDelete);
+            if (!ids.length) return;
+            
+            try {
+                const resp = await fetch('/api/jobs/delete', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ job_ids: ids })
+                });
+                const data = await readJsonResponse(resp);
+                if (resp.ok) {
+                    const deletedCount = (data.deleted || []).length;
+                    const skippedCount = (data.skipped || []).length;
+                    let msg = `Удалено: ${deletedCount}`;
+                    if (skippedCount) msg += `, пропущено: ${skippedCount}`;
+                    showStatus(msg, 'success');
+                    ids.forEach(id => selectedForDelete.delete(id));
+                    if (selectedJobId && ids.includes(selectedJobId)) {
+                        selectedJobId = null; renderResult(''); renderPreview(null);
+                    }
+                } else showStatus((data && (data.error || data.description)) || 'Ошибка удаления', 'error');
+            } catch (err) { showStatus(`Ошибка удаления: ${err.message}`, 'error'); }
+            
+            await loadJobs();
+        }
+
+        // ---------- Upload (multiple files) ----------
+        async function uploadFiles(fileList) {
+            const files = Array.from(fileList || []).filter(f => f && f.name);
+            if (!files.length) return;
+            
+            // Show chosen files
+            if (fileNameDisplay) {
+                fileNameDisplay.textContent = files.map(f => f.name).join(', ');
+            }
+            
+            const formData = new FormData();
+            files.forEach(f => formData.append('files', f));
+            
+            showStatus(`Загрузка ${files.length} файл(ов)...`, 'info');
+            try {
+                const resp = await fetch('/api/uploads', { method: 'POST', body: formData });
+                let data = null; try { data = await resp.json(); } catch (_) {}
+                if (resp.ok) {
+                    const created = (data && data.jobs) || [];
+                    const errors = (data && data.errors) || [];
+                    let msg = `Добавлено заданий: ${created.length}`;
+                    if (errors.length) msg += `; ошибок: ${errors.length}`;
+                    showStatus(msg, errors.length ? 'info' : 'success');
+                    await loadJobs();
+                    
+                    // Auto-start transcription for each uploaded job
+                    for (const job of created) {
+                        if (!job || !job.id) continue;
+                        await restartJob(job.id);
+                    }
+                } else showStatus((data && (data.error || data.description)) || 'Ошибка загрузки', 'error');
+            } catch (err) { showStatus(`Ошибка загрузки: ${err.message}`, 'error'); }
+        }
+
+        // ---------- Per-job settings popup ----------
+        function setVal(id, value) { const el = document.getElementById(id); if (el) el.value = value ?? ''; }
+        function setChecked(id, value) { const el = document.getElementById(id); if (el) el.checked = !!value; }
+        function getVal(id) { return document.getElementById(id)?.value ?? ''; }
+
+        function updateJobSettingsModelVisibility() {
+            const type = document.getElementById('job-setting-model-type')?.value || 'whisper';
+            document.getElementById('job-setting-whisper-wrapper')?.classList.toggle('hidden', type !== 'whisper');
+            document.getElementById('job-setting-ollama-wrapper')?.classList.toggle('hidden', type !== 'ollama');
+        }
+
+        async function openJobSettings(jobId) {
+            try {
+                const response = await fetch(`/api/jobs/${jobId}`);
+                if (!response.ok) { showStatus('Задание не найдено', 'error'); return; }
+                const job = await response.json();
+                settingsJobId = jobId;
+                
+                setVal('job-setting-name', job.name || job.filename || '');
+                setVal('job-setting-comments', job.comments || '');
+                setVal('job-setting-language', job.language === 'auto-detected' ? 'auto' : (job.language || 'auto'));
+                setVal('job-setting-device', job.device || 'cpu');
+                setVal('job-setting-compute-type', job.compute_type || 'int8');
+                setChecked('job-setting-vad', job.vad_filter);
+                setVal('job-setting-model-type', job.use_ollama ? 'ollama' : 'whisper');
+                
+                // Select model if option exists
+                const wm = job.whisper_model || 'large-v3';
+                const wSel = document.getElementById('job-setting-whisper-model');
+                if (wSel && Array.from(wSel.options).some(o => o.value === wm)) wSel.value = wm;
+                const oSel = document.getElementById('job-setting-ollama-model');
+                if (oSel && job.ollama_model && Array.from(oSel.options).some(o => o.value === job.ollama_model)) oSel.value = job.ollama_model;
+                
+                updateJobSettingsModelVisibility();
+                document.getElementById('job-settings-modal')?.classList.remove('hidden');
+            } catch (err) { showStatus(`Ошибка открытия настроек: ${err.message}`, 'error'); }
+        }
+
+        function closeJobSettings() {
+            document.getElementById('job-settings-modal')?.classList.add('hidden');
+            settingsJobId = null;
+        }
+
+        function readJobSettingsForm() {
+            const type = getVal('job-setting-model-type') || 'whisper';
+            return {
+                name: (getVal('job-setting-name') || '').trim(),
+                comments: getVal('job-setting-comments') || '',
+                language: getVal('job-setting-language') || 'auto',
+                device: getVal('job-setting-device') || 'cpu',
+                compute_type: getVal('job-setting-compute-type') || 'int8',
+                vad_filter: !!document.getElementById('job-setting-vad')?.checked,
+                model: getVal('job-setting-whisper-model') || 'large-v3',
+                whisper_model: getVal('job-setting-whisper-model') || 'large-v3',
+                ollama_model: getVal('job-setting-ollama-model') || '',
+                use_ollama: type === 'ollama',
+            };
+        }
+
+        async function saveJobSettings(rerun) {
+            if (!settingsJobId) return;
+            const jobId = settingsJobId;
+            const payload = readJobSettingsForm();
+            
+            try {
+                const saveResp = await fetch(`/api/jobs/${jobId}/settings`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!saveResp.ok) {
+                    let msg = 'Не удалось сохранить настройки';
+                    try { const d = await saveResp.json(); msg = d.error || d.description || msg; } catch (_) {}
+                    showStatus(msg, 'error');
+                    return;
+                }
+                
+                if (rerun) { closeJobSettings(); await restartJob(jobId, payload); }
+                else { showStatus('Настройки сохранены', 'success'); closeJobSettings(); await loadJobs(); }
+            } catch (err) { showStatus(`Ошибка сохранения: ${err.message}`, 'error'); }
+        }
+
+        // ---------- Events ----------
+        if (fileInput) {
+            fileInput.addEventListener('change', function(e) {
+                uploadFiles(e.target.files);
+                e.target.value = '';   // allow re-selecting same file
+            });
+        }
+        if (fileWrapper) {
+            fileWrapper.addEventListener('click', e => { if (e.target !== fileInput) fileInput && fileInput.click(); });
+            fileWrapper.addEventListener('dragover', e => { e.preventDefault(); fileWrapper.classList.add('dragover'); });
+            fileWrapper.addEventListener('dragleave', () => fileWrapper.classList.remove('dragover'));
+            fileWrapper.addEventListener('drop', e => {
+                e.preventDefault(); fileWrapper.classList.remove('dragover');
+                if (e.dataTransfer.files && e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
+            });
+        }
+        // Because upload-panel has inner content + hidden input, click on inner triggers label-like. We bind manual click.
+        // Prevent recursion when clicking inner input
+        if (fileWrapper && fileInput) {
+            fileWrapper.addEventListener('click', e => { if (e.target === fileInput) e.stopPropagation(); });
+        }
+
+        if (refreshJobsBtn) refreshJobsBtn.addEventListener('click', loadJobs);
+        if (deleteSelectedBtn) deleteSelectedBtn.addEventListener('click', deleteSelectedJobs);
+        
+        if (jobsList) {
+            jobsList.addEventListener('click', async function(e) {
+                if (e.target.closest('a')) return;
+                if (e.target.closest('.job-delete-check')) return;   // checkbox handled by 'change'
+                
+                const btn = e.target.closest('button');
+                if (!btn) {
+                    const row = e.target.closest('.job-item');
+                    if (row && row.dataset.jobId) selectJob(row.dataset.jobId);
+                    return;
+                }
+                
+                const jobId = btn.dataset.jobId;
+                if (!jobId) return;
+                
+                if (btn.classList.contains('job-pause-start')) {
+                    const mode = btn.dataset.mode || 'idle';
+                    if (mode === 'idle') { restartJob(jobId); return; }
+                    if (mode === 'paused') { await sendControlFor(jobId, 'resume'); }
+                    else { await sendControlFor(jobId, 'pause'); }   // running
+                    await loadJobs(); return;
+                }
+                if (btn.classList.contains('job-stop')) { await sendControlFor(jobId, 'stop'); await loadJobs(); return; }
+                if (btn.classList.contains('job-settings')) { openJobSettings(jobId); return; }
+                if (btn.classList.contains('job-download-toggle')) {
+                    document.querySelectorAll('.job-download-menu').forEach(m => { if (m !== btn.nextElementSibling) m.classList.add('hidden'); });
+                    btn.nextElementSibling?.classList.toggle('hidden'); return;
+                }
+                if (btn.classList.contains('job-select')) { selectJob(jobId); return; }
+            });
+            
+            jobsList.addEventListener('change', function(e) {
+                const check = e.target.closest('.job-delete-check');
+                if (!check) return;
+                const jobId = check.dataset.jobId;
+                if (check.checked) selectedForDelete.add(jobId); else selectedForDelete.delete(jobId);
+                updateDeleteSelectedState();
+            });
+        }
+        
+        document.addEventListener('click', e => {
+            if (!e.target.closest('.job-download')) document.querySelectorAll('.job-download-menu').forEach(m => m.classList.add('hidden'));
+        });
+
+        // Modal
+        document.getElementById('job-setting-cancel')?.addEventListener('click', closeJobSettings);
+        document.getElementById('job-setting-save')?.addEventListener('click', () => saveJobSettings(false));
+        document.getElementById('job-setting-rerun')?.addEventListener('click', () => saveJobSettings(true));
+        document.getElementById('job-setting-model-type')?.addEventListener('change', updateJobSettingsModelVisibility);
+        
+        // Footer buttons
+        document.getElementById('old-transcriptions')?.addEventListener('click', openOldTranscriptions);
+        document.getElementById('old-transcriptions-close')?.addEventListener('click', () => document.getElementById('old-transcriptions-modal')?.classList.add('hidden'));
+        document.getElementById('old-transcriptions-refresh')?.addEventListener('click', renderOldTranscriptions);
+        document.querySelector('#old-transcriptions-modal .modal-backdrop')?.addEventListener('click', () => document.getElementById('old-transcriptions-modal')?.classList.add('hidden'));
+        
+        document.getElementById('app-settings')?.addEventListener('click', openAppSettings);
+        document.getElementById('app-setting-cancel')?.addEventListener('click', closeAppSettings);
+        document.getElementById('app-setting-save')?.addEventListener('click', saveAppSettings);
+        document.getElementById('app-setting-model-type')?.addEventListener('change', updateAppSettingsModelVisibility);
+        document.querySelector('#app-settings-modal .modal-backdrop')?.addEventListener('click', closeAppSettings);
+        document.querySelector('#job-settings-modal .modal-backdrop')?.addEventListener('click', closeJobSettings);
+        document.addEventListener('keydown', e => { if (e.key === 'Escape') closeJobSettings(); });
+
+        // ---------- Footer ----------
+        async function loadSystem() {
+            try {
+                const resp = await fetch('/api/system');
+                const d = await resp.json();
+                if (footerModel) footerModel.textContent = d.model || 'large-v3';
+                let load = `CPU ${d.cpu_percent ?? 0}% · RAM ${d.ram_percent ?? 0}%`;
+                if (d.ram_used_gb != null && d.ram_total_gb != null) load += ` · ${d.ram_used_gb}/${d.ram_total_gb} ГБ`;
+                if (d.gpu) {
+                    const g = d.gpu;
+                    load += ` · GPU ${Math.round(g.utilization_percent || 0)}%`;
+                    if (g.memory_used_mb != null && g.memory_total_mb != null) {
+                        load += ` ${(g.memory_used_mb / 1024).toFixed(1)}/${(g.memory_total_mb / 1024).toFixed(1)} ГБ`;
+                    }
+                }
+                if (footerLoad) footerLoad.textContent = load;
+                if (footerStatus) footerStatus.textContent = d.status || 'готов к работе';
+            } catch (_) {}
+        }
+
+        // ---------- Init + polling ----------
+        async function init() {
+            await loadModels();
+            await loadJobs();
+            await loadSystem();
+        }
+
+        init();
+        setInterval(loadJobs, 3000);     // keep statuses + preview fresh
+        setInterval(loadSystem, 3000);   // system footer
+    </script>
+</body>
+</html>

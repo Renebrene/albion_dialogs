@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Speaker diarization + transcription segment labeling using sherpa-onnx.
+
+Pipeline:
+  1. audio diarization -> speaker spans (start, end, speaker_id)
+  2. align transcription segments (with timestamps) to speaker spans
+  3. render per-speaker transcript
+
+No Hugging Face token required. Models are downloaded on first use into
+models/diarization.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tarfile
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+PROJECT_DIR = Path(__file__).resolve().parent
+MODELS_DIR = PROJECT_DIR / "models" / "diarization"
+
+SEGMENTATION_MODEL = MODELS_DIR / "sherpa-onnx-pyannote-segmentation-3-0" / "model.onnx"
+EMBEDDING_MODEL = MODELS_DIR / "3dspeaker_eres2net_base_16k.onnx"
+
+SEGMENTATION_TAR_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+    "speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
+)
+EMBEDDING_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+    "speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+)
+
+_diarizer = None
+_diarizer_failed = False
+
+
+def _download(url: str, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    urllib.request.urlretrieve(url, dest)
+
+
+def ensure_diarization_models() -> bool:
+    """Download diarization models if missing. Returns True if ready."""
+    try:
+        MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        
+        if not SEGMENTATION_MODEL.exists():
+            archive = MODELS_DIR / "sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
+            _download(SEGMENTATION_TAR_URL, archive)
+            with tarfile.open(archive, "r:bz2") as tf:
+                tf.extractall(MODELS_DIR, filter="data")
+            archive.unlink(missing_ok=True)
+        
+        if not EMBEDDING_MODEL.exists():
+            _download(EMBEDDING_URL, EMBEDDING_MODEL)
+        
+        return SEGMENTATION_MODEL.exists() and EMBEDDING_MODEL.exists()
+    except Exception:
+        return False
+
+
+def get_diarizer():
+    """Return cached sherpa-onnx OfflineSpeakerDiarization or None."""
+    global _diarizer, _diarizer_failed
+    
+    if _diarizer is not None:
+        return _diarizer
+    if _diarizer_failed:
+        return None
+    
+    try:
+        import sherpa_onnx
+        
+        if not ensure_diarization_models():
+            _diarizer_failed = True
+            return None
+        
+        config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
+            segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+                pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
+                    model=str(SEGMENTATION_MODEL),
+                ),
+            ),
+            embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                model=str(EMBEDDING_MODEL),
+            ),
+            clustering=sherpa_onnx.FastClusteringConfig(
+                num_clusters=int(os.environ.get("ALBION_NUM_SPEAKERS", "-1")),
+                threshold=float(os.environ.get("ALBION_DIARIZATION_THRESHOLD", "0.5")),
+            ),
+            min_duration_on=float(os.environ.get("ALBION_DIARIZATION_MIN_ON", "0.3")),
+            min_duration_off=float(os.environ.get("ALBION_DIARIZATION_MIN_OFF", "0.5")),
+        )
+        _diarizer = sherpa_onnx.OfflineSpeakerDiarization(config)
+        return _diarizer
+    except Exception:
+        _diarizer_failed = True
+        return None
+
+
+def get_speaker_spans(audio_path: str) -> List[Dict[str, Any]]:
+    """Return diarization spans: [{start, end, speaker}]."""
+    diarizer = get_diarizer()
+    if diarizer is None:
+        return []
+    
+    try:
+        # Decode audio to 16kHz mono float32 using faster-whisper's robust decoder
+        import faster_whisper
+        samples = faster_whisper.decode_audio(audio_path, sampling_rate=diarizer.sample_rate)
+        if samples is None or len(samples) == 0:
+            return []
+        
+        result = diarizer.process(samples).sort_by_start_time()
+        spans = []
+        for seg in result:
+            spans.append({
+                "start": float(getattr(seg, "start", 0.0) or 0.0),
+                "end": float(getattr(seg, "end", 0.0) or 0.0),
+                "speaker": int(getattr(seg, "speaker", 0) or 0),
+            })
+        return spans
+    except Exception:
+        return []
+
+
+def _overlap(a_start: float, a_end: float, b_start: float, b_end: float) -> float:
+    return max(0.0, min(a_end, b_end) - max(a_start, b_start))
+
+
+def speaker_name(speaker_id: int) -> str:
+    return f"Спикер {speaker_id + 1}"
+
+
+def assign_speakers(
+    transcription_segments: List[Dict[str, Any]],
+    speaker_spans: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Attach `speaker` id to transcription segments by maximum timestamp overlap.
+    
+    Raw diarization cluster ids are renumbered sequentially (Спикер 1, Спикер 2, ...)
+    in order of first appearance in this transcript.
+    """
+    labeled = []
+    raw_to_local = {}   # raw diarization speaker id -> local sequential id
+    
+    for seg in transcription_segments:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        
+        start = float(seg.get("start") or 0.0)
+        end = float(seg.get("end") or start)
+        raw_speaker = 0
+        
+        if speaker_spans:
+            speaker_segments = [
+                (span, _overlap(start, end, span.get("start", 0.0), span.get("end", 0.0)))
+                for span in speaker_spans
+            ]
+            best_span, best_overlap = max(speaker_segments, key=lambda x: x[1])
+            if best_overlap <= 0:
+                # No timestamp overlap - choose nearest span by midpoint distance
+                midpoint = (start + end) / 2.0
+                best_span = min(
+                    speaker_spans,
+                    key=lambda s: min(
+                        abs(midpoint - s.get("start", 0.0)),
+                        abs(midpoint - s.get("end", 0.0)),
+                    ),
+                )
+            raw_speaker = int(best_span.get("speaker", 0) or 0)
+        
+        if raw_speaker not in raw_to_local:
+            raw_to_local[raw_speaker] = len(raw_to_local)
+        speaker = raw_to_local[raw_speaker]
+        
+        labeled.append({**seg, "speaker": speaker, "speaker_name": speaker_name(speaker)})
+    
+    return labeled
+
+
+def render_speaker_transcript(transcription_segments: List[Dict[str, Any]]) -> str:
+    """Render contiguous per-speaker blocks.
+
+    Format:
+      Спикер 1: text...
+      
+      Спикер 2: text...
+    """
+    groups = []
+    
+    for seg in transcription_segments:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        label = seg.get("speaker_name") or speaker_name(int(seg.get("speaker") or 0))
+        
+        if groups and groups[-1]["speaker_name"] == label:
+            groups[-1]["text"].append(text)
+        else:
+            groups.append({"speaker_name": label, "text": [text]})
+    
+    return "\n\n".join(
+        f"{group['speaker_name']}: {' '.join(group['text']).strip()}"
+        for group in groups
+    ).strip()
+
+
+def format_segments_with_speakers(
+    audio_path: str,
+    transcription_segments: List[Dict[str, Any]],
+) -> str:
+    """Diarize audio + align transcription segments; render speaker-separated transcript.
+
+    Returns empty string if diarization can't run; caller should fall back to raw.
+    """
+    if not transcription_segments:
+        return ""
+    
+    # Keep only segments with text + timestamps
+    clean_segments = []
+    for seg in transcription_segments:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        clean_segments.append({
+            "text": seg.get("text") or text,
+            "start": seg.get("start"),
+            "end": seg.get("end"),
+        })
+    if not clean_segments:
+        return ""
+    
+    speaker_spans = get_speaker_spans(audio_path)
+    labeled = assign_speakers(clean_segments, speaker_spans)
+    return render_speaker_transcript(labeled)

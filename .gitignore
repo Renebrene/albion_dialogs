@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Runtime state + user data (server stores these on disk, don't commit)
+data/
+uploads/
+*.db
+*.sqlite
+*.sqlite3
+
+# Downloaded diarization/other model files
+models/
+models/diarization/
+
+# OS + editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+nohup.out
+
+# Temp
+/tmp/
+.transcribe_tmp/
