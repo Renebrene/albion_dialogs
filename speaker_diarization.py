@@ -23,7 +23,8 @@ PROJECT_DIR = Path(__file__).resolve().parent
 MODELS_DIR = PROJECT_DIR / "models" / "diarization"
 
 SEGMENTATION_MODEL = MODELS_DIR / "sherpa-onnx-pyannote-segmentation-3-0" / "model.onnx"
-EMBEDDING_MODEL = MODELS_DIR / "3dspeaker_eres2net_base_16k.onnx"
+DEFAULT_EMBEDDING_MODEL = MODELS_DIR / "3dspeaker_eres2net_base_16k.onnx"
+EMBEDDING_MODEL = Path(os.environ.get("ALBION_DIARIZATION_EMBEDDING_MODEL", str(DEFAULT_EMBEDDING_MODEL)))
 
 SEGMENTATION_TAR_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
@@ -57,7 +58,11 @@ def ensure_diarization_models() -> bool:
             archive.unlink(missing_ok=True)
         
         if not EMBEDDING_MODEL.exists():
-            _download(EMBEDDING_URL, EMBEDDING_MODEL)
+            if EMBEDDING_MODEL == DEFAULT_EMBEDDING_MODEL:
+                _download(EMBEDDING_URL, EMBEDDING_MODEL)
+            else:
+                # Custom embedding model must already exist or be downloaded by caller
+                return False
         
         return SEGMENTATION_MODEL.exists() and EMBEDDING_MODEL.exists()
     except Exception:
