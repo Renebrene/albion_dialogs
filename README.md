@@ -88,6 +88,8 @@ Server stores state in `data/albion_dialogs.db` (SQLite); uploaded files in `dat
 - Per-job name (default = original filename, editable); uploaded file name, upload date+time, size (MB), duration (m:ss).
 - **Pause/start** combined toggle + separate **stop**; per-job pause + stop + restart + re-do with changed settings + comment.
 - **Pause + stop**: partial transcription is output and saved; `stopped` flag; status `stopped`.
+- **Hard stop**: transcription runs in a separate worker process; `stop` kills the worker immediately (`terminate`, then `kill` fallback), closes output, frees model/GPU resources, returns + persists partial transcription; `stopped`, `transcription archive`, `result`, `renderJobs` update.
+- Pause halts worker scheduling between chunks/segments; resume continues; stop wakes paused processing and terminates it.
 - **Delete selected**: removes job + original file; transcription remains in persistent archive.
 - **Old transcriptions** (footer right): full transcription archive, incl. jobs whose original file was removed.
 - **Footer**: model, system load (CPU/RAM/GPU), status; **right**: old transcriptions + app defaults.
