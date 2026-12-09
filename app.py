@@ -959,6 +959,17 @@ def iter_whisper_segments(
         raise last_error
 
 
+def _num_speakers_value(value, default=-1) -> int:
+    """Parse num_speakers: -1/0/None/''/auto = auto-detect; positive int = fixed count."""
+    if value in (None, "", "auto", "auto-detect"):
+        return -1
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else -1
+
+
 def transcribe_with_ollama(
     audio_path: str,
     model_name: str,
@@ -1799,6 +1810,13 @@ def rerun_job_stream(job_id: str):
     if not isinstance(overrides, dict):
         overrides = {}
     
+    try:
+        current_settings = json.loads(job.get("settings") or "{}")
+    except Exception:
+        current_settings = {}
+    if not isinstance(current_settings, dict):
+        current_settings = {}
+    
     def pick(key, current, default=""):
         if key in overrides and overrides[key] not in (None, ""):
             return overrides[key]
@@ -1821,10 +1839,35 @@ def rerun_job_stream(job_id: str):
     
     model_size = overrides.get("model") or overrides.get("whisper_model") or job.get("whisper_model") or "large-v3"
     
+    num_speakers = _num_speakers_value(
+        overrides.get("num_speakers", current_settings.get("num_speakers", -1)),
+        default=-1,
+    )
+    diarization_threshold = overrides.get(
+        "diarization_threshold",
+        current_settings.get("diarization_threshold", os.environ.get("ALBION_DIARIZATION_THRESHOLD", 0.5)),
+    )
+    try:
+        diarization_threshold = float(diarization_threshold if diarization_threshold not in (None, "") else 0.5)
+    except (TypeError, ValueError):
+        diarization_threshold = 0.5
+    
     with JOBS_LOCK:
         if job_id in JOBS:
             abort(409, f"Job already running: {job_id}")
         JOBS[job_id] = {"state": "running", "stop": False, "created": time.time()}
+    
+    merged_settings = dict(current_settings)
+    merged_settings.update({
+        "model": model_size,
+        "language": language or "auto",
+        "device": device,
+        "compute_type": compute_type,
+        "vad_filter": vad_filter,
+        "comments": comments,
+        "num_speakers": num_speakers,
+        "diarization_threshold": diarization_threshold,
+    })
     
     update_job(
         job_id,
@@ -1833,6 +1876,7 @@ def rerun_job_stream(job_id: str):
         compute_type=compute_type, vad_filter=vad_filter,
         whisper_model=model_size, ollama_model="", use_ollama=False,
         started_at=time.time(), finished_at=None, stopped=0,
+        settings=merged_settings,
     )
     
     def sse(payload: Dict[str, Any]) -> str:
@@ -1868,7 +1912,12 @@ def rerun_job_stream(job_id: str):
             full_text = raw_full_text
             try:
                 from speaker_diarization import format_segments_with_speakers
-                speaker_text = format_segments_with_speakers(stored_path, transcription_segments)
+                speaker_text = format_segments_with_speakers(
+                    stored_path,
+                    transcription_segments,
+                    num_clusters=num_speakers,
+                    threshold=diarization_threshold,
+                )
                 if speaker_text:
                     full_text = speaker_text
             except Exception as diar_err:
@@ -2058,6 +2107,12 @@ def update_job_settings(job_id: str):
         payload = request.form.to_dict() if request.form else {}
     
     fields: Dict[str, Any] = {}
+    try:
+        current_settings = json.loads(job.get("settings") or "{}")
+    except Exception:
+        current_settings = {}
+    if not isinstance(current_settings, dict):
+        current_settings = {}
     
     if "name" in payload:
         fields["name"] = (payload.get("name") or "").strip() or (job.get("filename") or "")
@@ -2083,6 +2138,24 @@ def update_job_settings(job_id: str):
         if isinstance(v, str):
             v = v.lower() in ("1", "true", "yes", "on")
         fields["use_ollama"] = bool(v)
+    
+    # Diarization / speaker-output settings
+    settings_changed = False
+    for key in ("num_speakers", "diarization_threshold"):
+        if key not in payload:
+            continue
+        value = payload.get(key)
+        if key == "num_speakers":
+            value = _num_speakers_value(value, default=-1)
+        else:
+            try:
+                value = float(value if value not in (None, "") else 0.5)
+            except (TypeError, ValueError):
+                value = 0.5
+        current_settings[key] = value
+        settings_changed = True
+    if settings_changed:
+        fields["settings"] = current_settings
     
     if fields:
         update_job(job_id, **fields)

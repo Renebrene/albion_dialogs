@@ -35,6 +35,7 @@ EMBEDDING_URL = (
 )
 
 _diarizer = None
+_diarizer_key = None
 _diarizer_failed = False
 
 
@@ -63,12 +64,36 @@ def ensure_diarization_models() -> bool:
         return False
 
 
-def get_diarizer():
-    """Return cached sherpa-onnx OfflineSpeakerDiarization or None."""
-    global _diarizer, _diarizer_failed
+def get_diarizer(
+    num_clusters: Optional[int] = None,
+    threshold: Optional[float] = None,
+    min_duration_on: Optional[float] = None,
+    min_duration_off: Optional[float] = None,
+):
+    """Return cached sherpa-onnx OfflineSpeakerDiarization or None.
     
-    if _diarizer is not None:
+    Args:
+      num_clusters: -1/0/None = auto-detect; positive int = fixed speaker count
+      threshold: clustering threshold; uses ALBION_DIARIZATION_THRESHOLD / 0.5
+      min_duration_on / min_duration_off: speech/pause duration filters
+    """
+    global _diarizer, _diarizer_key, _diarizer_failed
+    
+    n_clusters = int(num_clusters if num_clusters is not None else os.environ.get("ALBION_NUM_SPEAKERS", "-1") or -1)
+    if n_clusters == 0:
+        n_clusters = -1
+    n_clusters = max(-1, n_clusters)
+    
+    threshold_val = float(threshold if threshold is not None else os.environ.get("ALBION_DIARIZATION_THRESHOLD", "0.5") or 0.5)
+    min_on = float(min_duration_on if min_duration_on is not None else os.environ.get("ALBION_DIARIZATION_MIN_ON", "0.3") or 0.3)
+    min_off = float(min_duration_off if min_duration_off is not None else os.environ.get("ALBION_DIARIZATION_MIN_OFF", "0.5") or 0.5)
+    
+    cache_key = (n_clusters, threshold_val, min_on, min_off)
+    
+    if _diarizer is not None and _diarizer_key == cache_key:
         return _diarizer
+    if _diarizer_key != cache_key:
+        _diarizer_failed = False
     if _diarizer_failed:
         return None
     
@@ -89,22 +114,35 @@ def get_diarizer():
                 model=str(EMBEDDING_MODEL),
             ),
             clustering=sherpa_onnx.FastClusteringConfig(
-                num_clusters=int(os.environ.get("ALBION_NUM_SPEAKERS", "-1")),
-                threshold=float(os.environ.get("ALBION_DIARIZATION_THRESHOLD", "0.5")),
+                num_clusters=n_clusters,
+                threshold=threshold_val,
             ),
-            min_duration_on=float(os.environ.get("ALBION_DIARIZATION_MIN_ON", "0.3")),
-            min_duration_off=float(os.environ.get("ALBION_DIARIZATION_MIN_OFF", "0.5")),
+            min_duration_on=min_on,
+            min_duration_off=min_off,
         )
         _diarizer = sherpa_onnx.OfflineSpeakerDiarization(config)
+        _diarizer_key = cache_key
+        _diarizer_failed = False
         return _diarizer
     except Exception:
         _diarizer_failed = True
         return None
 
 
-def get_speaker_spans(audio_path: str) -> List[Dict[str, Any]]:
+def get_speaker_spans(
+    audio_path: str,
+    num_clusters: Optional[int] = None,
+    threshold: Optional[float] = None,
+    min_duration_on: Optional[float] = None,
+    min_duration_off: Optional[float] = None,
+) -> List[Dict[str, Any]]:
     """Return diarization spans: [{start, end, speaker}]."""
-    diarizer = get_diarizer()
+    diarizer = get_diarizer(
+        num_clusters=num_clusters,
+        threshold=threshold,
+        min_duration_on=min_duration_on,
+        min_duration_off=min_duration_off,
+    )
     if diarizer is None:
         return []
     
@@ -214,6 +252,10 @@ def render_speaker_transcript(transcription_segments: List[Dict[str, Any]]) -> s
 def format_segments_with_speakers(
     audio_path: str,
     transcription_segments: List[Dict[str, Any]],
+    num_clusters: Optional[int] = None,
+    threshold: Optional[float] = None,
+    min_duration_on: Optional[float] = None,
+    min_duration_off: Optional[float] = None,
 ) -> str:
     """Diarize audio + align transcription segments; render speaker-separated transcript.
 
@@ -236,6 +278,12 @@ def format_segments_with_speakers(
     if not clean_segments:
         return ""
     
-    speaker_spans = get_speaker_spans(audio_path)
+    speaker_spans = get_speaker_spans(
+        audio_path,
+        num_clusters=num_clusters,
+        threshold=threshold,
+        min_duration_on=min_duration_on,
+        min_duration_off=min_duration_off,
+    )
     labeled = assign_speakers(clean_segments, speaker_spans)
     return render_speaker_transcript(labeled)

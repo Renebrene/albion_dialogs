@@ -447,6 +447,17 @@
                 <label for="job-setting-vad">VAD (фильтр шума/пауз)</label>
             </div>
             
+            <div class="form-row">
+                <div class="form-group">
+                    <label>Количество спикеров</label>
+                    <input type="number" id="job-setting-num-speakers" min="1" step="1" placeholder="Авто">
+                </div>
+                <div class="form-group">
+                    <label>Порог diarization</label>
+                    <input type="number" id="job-setting-diarization-threshold" min="0.1" max="2" step="0.05" value="0.5">
+                </div>
+            </div>
+            
             <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:20px;flex-wrap:wrap;">
                 <button class="btn btn-secondary" id="job-setting-cancel" type="button">Отмена</button>
                 <button class="btn btn-secondary" id="job-setting-save" type="button">Сохранить</button>
@@ -1106,6 +1117,14 @@
                 setChecked('job-setting-vad', job.vad_filter);
                 setVal('job-setting-model-type', job.use_ollama ? 'ollama' : 'whisper');
                 
+                // Speaker diarization settings
+                let jobSettings = {};
+                try { jobSettings = typeof job.settings === 'string' ? JSON.parse(job.settings || '{}') : (job.settings || {}); }
+                catch (_) { jobSettings = {}; }
+                const numSpeakers = jobSettings.num_speakers ?? job.num_speakers ?? '';
+                setVal('job-setting-num-speakers', numSpeakers === -1 || numSpeakers === 0 ? '' : numSpeakers);
+                setVal('job-setting-diarization-threshold', jobSettings.diarization_threshold ?? job.diarization_threshold ?? 0.5);
+                
                 // Select model if option exists
                 const wm = job.whisper_model || 'large-v3';
                 const wSel = document.getElementById('job-setting-whisper-model');
@@ -1125,6 +1144,10 @@
 
         function readJobSettingsForm() {
             const type = getVal('job-setting-model-type') || 'whisper';
+            const numSpeakersRaw = (getVal('job-setting-num-speakers') || '').trim();
+            const numSpeakers = numSpeakersRaw === '' ? -1 : Math.max(1, parseInt(numSpeakersRaw, 10) || -1);
+            const diarizationThresholdRaw = getVal('job-setting-diarization-threshold');
+            const diarizationThreshold = diarizationThresholdRaw === '' ? 0.5 : (parseFloat(diarizationThresholdRaw) || 0.5);
             return {
                 name: (getVal('job-setting-name') || '').trim(),
                 comments: getVal('job-setting-comments') || '',
@@ -1136,6 +1159,8 @@
                 whisper_model: getVal('job-setting-whisper-model') || 'large-v3',
                 ollama_model: getVal('job-setting-ollama-model') || '',
                 use_ollama: type === 'ollama',
+                num_speakers: numSpeakers,            // -1 = auto-detect; positive int = fixed speaker count
+                diarization_threshold: diarizationThreshold,
             };
         }
 
