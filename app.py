@@ -476,6 +476,25 @@ def get_media_duration(path: str) -> float:
         return 0.0
 
 
+def _terminate_process(process) -> None:
+    """Hard-stop a worker process (terminate, then kill if needed)."""
+    if process is None:
+        return
+    try:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=1.0)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=1.0)
+    except Exception:
+        pass
+    try:
+        _cleanup_cuda_memory()
+    except Exception:
+        pass
+
+
 def check_pause_stop(job_id: Optional[str]) -> bool:
     """Check pause/stop controls for a job.
     
@@ -614,6 +633,50 @@ def _retry_attempts(device: str, compute_type: str) -> list:
     return attempts
 
 
+class TranscriptionCancelled(Exception):
+    """Raised internally when a transcription job requests stop."""
+
+
+# CTranslate2 cancellation shim: check stop/pause before scheduling each
+# model.generate call. We patch the class once + track which inner models
+# belong to which jobs. Original method is preserved + called through.
+_CT2_JOB_BY_MODEL: Dict[int, str] = {}
+_CT2_PATCH_LOCK = threading.Lock()
+_ORIGINAL_CT2_GENERATE = None
+
+
+def _cancellable_ct2_generate(self, *args, **kwargs):
+    job_id = _CT2_JOB_BY_MODEL.get(id(self))
+    if job_id:
+        if check_pause_stop(job_id):   # blocks while paused; returns True on stop
+            raise TranscriptionCancelled(job_id)
+    if _ORIGINAL_CT2_GENERATE is None:
+        raise RuntimeError("CTranslate2 generate was not initialized")
+    return _ORIGINAL_CT2_GENERATE(self, *args, **kwargs)
+
+
+def _register_ct2_cancel(model, job_id: Optional[str]) -> bool:
+    """Register inner CTranslate2 Whisper model for cancellation checks."""
+    if not job_id:
+        return False
+    
+    global _ORIGINAL_CT2_GENERATE
+    
+    with _CT2_PATCH_LOCK:
+        if _ORIGINAL_CT2_GENERATE is None:
+            _ORIGINAL_CT2_GENERATE = type(model).generate
+            type(model).generate = _cancellable_ct2_generate
+        _CT2_JOB_BY_MODEL[id(model)] = job_id
+    return True
+
+
+def _unregister_ct2_cancel(model) -> None:
+    if model is None:
+        return
+    with _CT2_PATCH_LOCK:
+        _CT2_JOB_BY_MODEL.pop(id(model), None)
+
+
 def transcribe_with_whisper(
     audio_path: str,
     model_size: str = "large-v3",
@@ -661,12 +724,16 @@ def transcribe_with_whisper(
     
     for attempt_idx, (attempt_device, attempt_compute_type) in enumerate(attempts):
         model = None
+        inner_model = None
+        segments = None
         try:
             model_kwargs = {"device": attempt_device, "compute_type": attempt_compute_type}
             if vad_parameters:
                 model_kwargs["vad_parameters"] = vad_parameters
             
             model = faster_whisper.WhisperModel(model_size, **model_kwargs)
+            inner_model = getattr(model, "model", None)
+            _register_ct2_cancel(inner_model, job_id) if inner_model is not None else None
             
             segments, info = model.transcribe(audio_path, **transcribe_kwargs)
             
@@ -680,6 +747,9 @@ def transcribe_with_whisper(
             # Honor stop/pause requested after last segment
             check_pause_stop(job_id)
             return " ".join(parts)
+        except TranscriptionCancelled:
+            # Stop requested - return partial transcription accumulated so far
+            return " ".join(locals().get("parts", []))
         except RuntimeError as e:
             last_error = e
             if not _is_oom_error(e) or attempt_idx == len(attempts) - 1:
@@ -688,6 +758,12 @@ def transcribe_with_whisper(
             _cleanup_cuda_memory()
             release_ollama_gpu_memory()
         finally:
+            try:
+                if segments is not None and hasattr(segments, "close"):
+                    segments.close()
+            except Exception:
+                pass
+            _unregister_ct2_cancel(inner_model)
             try:
                 if model is not None:
                     del model
@@ -698,6 +774,101 @@ def transcribe_with_whisper(
     if last_error:
         raise last_error
     return ""
+
+
+def stream_job_segments_process(
+    job_id: str,
+    audio_path: str,
+    model_size: str,
+    language: Optional[str],
+    device: str,
+    compute_type: str,
+    vad_filter: bool,
+    vad_parameters: Optional[Dict[str, Any]] = None,
+    comments: str = "",
+):
+    """Run transcription in a separate worker process + stream segments.
+    
+    Stop request kills worker process immediately. Pause pauses worker
+    between chunks/segments. Partial segments already received remain.
+    """
+    import multiprocessing
+    import queue as queue_mod
+    
+    ctx = multiprocessing.get_context("spawn")
+    output_queue = ctx.Queue()
+    cancel_event = ctx.Event()
+    pause_event = ctx.Event()
+    
+    from transcribe_worker import transcribe_worker
+    
+    process = ctx.Process(
+        target=transcribe_worker,
+        args=(
+            output_queue,
+            cancel_event,
+            pause_event,
+            audio_path,
+            model_size,
+            language,
+            device,
+            compute_type,
+            bool(vad_filter),
+            vad_parameters,
+            comments,
+        ),
+        daemon=True,
+    )
+    process.start()
+    
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if job is not None:
+            job["process"] = process
+            job["cancel_event"] = cancel_event
+            job["pause_event"] = pause_event
+            if job.get("stop"):
+                cancel_event.set()
+    
+    try:
+        while True:
+            try:
+                event = output_queue.get(timeout=0.1)
+            except queue_mod.Empty:
+                if not process.is_alive():
+                    break
+                continue
+            
+            event_type = event.get("type")
+            if event_type == "segment":
+                yield {
+                    "text": event.get("text") or "",
+                    "start": event.get("start"),
+                    "end": event.get("end"),
+                }
+            elif event_type == "worker_done":
+                break
+            elif event_type == "error":
+                raise RuntimeError(event.get("message") or "Transcription worker error")
+            
+            with JOBS_LOCK:
+                stop_requested = bool(JOBS.get(job_id, {}).get("stop"))
+            if stop_requested:
+                # Stop button kills worker; return partial output accumulated by caller
+                _terminate_process(process)
+                break
+    finally:
+        _terminate_process(process)
+        try:
+            output_queue.close()
+        except Exception:
+            pass
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            if job is not None:
+                job.pop("process", None)
+                job.pop("cancel_event", None)
+                job.pop("pause_event", None)
 
 
 def iter_whisper_segments(
@@ -734,6 +905,8 @@ def iter_whisper_segments(
     
     for attempt_idx, (attempt_device, attempt_compute_type) in enumerate(attempts):
         model = None
+        inner_model = None
+        segments = None
         yielded_any = False
         try:
             model_kwargs = {"device": attempt_device, "compute_type": attempt_compute_type}
@@ -741,6 +914,8 @@ def iter_whisper_segments(
                 model_kwargs["vad_parameters"] = vad_parameters
             
             model = faster_whisper.WhisperModel(model_size, **model_kwargs)
+            inner_model = getattr(model, "model", None)
+            _register_ct2_cancel(inner_model, job_id) if inner_model is not None else None
             segments, info = model.transcribe(audio_path, **transcribe_kwargs)
             
             for segment in segments:
@@ -755,6 +930,9 @@ def iter_whisper_segments(
             # Honor stop/pause requested after last segment
             check_pause_stop(job_id)
             return
+        except TranscriptionCancelled:
+            # Stop requested - return partial transcription emitted so far
+            return
         except RuntimeError as e:
             last_error = e
             can_retry = _is_oom_error(e) and attempt_idx < len(attempts) - 1 and not yielded_any
@@ -764,6 +942,12 @@ def iter_whisper_segments(
             _cleanup_cuda_memory()
             release_ollama_gpu_memory()
         finally:
+            try:
+                if segments is not None and hasattr(segments, "close"):
+                    segments.close()
+            except Exception:
+                pass
+            _unregister_ct2_cancel(inner_model)
             try:
                 if model is not None:
                     del model
@@ -1259,6 +1443,9 @@ def transcribe_control():
         if action == "pause":
             if active is not None:
                 active["state"] = "paused"
+                pause_event = active.get("pause_event")
+                if pause_event is not None:
+                    pause_event.set()
                 update_job(job_id, status="paused")
             elif persistent_status in ("running", "paused", "stopping"):
                 update_job(job_id, status="paused")
@@ -1266,6 +1453,9 @@ def transcribe_control():
         elif action == "resume":
             if active is not None:
                 active["state"] = "running"
+                pause_event = active.get("pause_event")
+                if pause_event is not None:
+                    pause_event.clear()
                 update_job(job_id, status="running")
             elif persistent_status in ("running", "paused", "stopping"):
                 update_job(job_id, status="running")
@@ -1274,6 +1464,14 @@ def transcribe_control():
             if active is not None:
                 active["stop"] = True
                 active["state"] = "running"   # wake up if paused
+                # Hard stop: kill separate worker process immediately
+                cancel_event = active.get("cancel_event")
+                pause_event = active.get("pause_event")
+                if cancel_event is not None:
+                    cancel_event.set()
+                if pause_event is not None:
+                    pause_event.clear()
+                _terminate_process(active.get("process"))
                 update_job(job_id, status="stopping")
             elif persistent_status in ("running", "paused", "stopping"):
                 update_job(job_id, status="stopped", finished_at=time.time(), stopped=1)
@@ -1515,15 +1713,15 @@ def transcribe_stream():
         full_parts = []
         transcription_segments = []
         try:
-            for seg in iter_whisper_segments(
-                str(file_path),
+            for seg in stream_job_segments_process(
+                job_id=job_id,
+                audio_path=str(file_path),
                 model_size=model_size,
                 language=language,
                 device=device,
                 compute_type=compute_type,
                 vad_filter=vad_filter,
                 comments=comments,
-                job_id=job_id,
             ):
                 seg_text = seg.get("text") or ""
                 full_parts.append(seg_text)
@@ -1645,15 +1843,15 @@ def rerun_job_stream(job_id: str):
         full_parts = []
         transcription_segments = []
         try:
-            for seg in iter_whisper_segments(
-                stored_path,
+            for seg in stream_job_segments_process(
+                job_id=job_id,
+                audio_path=stored_path,
                 model_size=model_size,
                 language=language,
                 device=device,
                 compute_type=compute_type,
                 vad_filter=vad_filter,
                 comments=comments,
-                job_id=job_id,
             ):
                 seg_text = seg.get("text") or ""
                 full_parts.append(seg_text)
