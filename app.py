@@ -387,6 +387,7 @@ recover_stale_jobs()
 
 # ---------- Application defaults (server-persisted) ----------
 SETTINGS_PATH = DATA_DIR / "settings.json"
+SECRETS_PATH = DATA_DIR / "secrets.json"   # runtime secrets; NOT committed; never returned to clients
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "model_type": "whisper",   # "whisper" | "ollama"
@@ -398,7 +399,102 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "vad_filter": True,
     "comments": "",            # optional default comment for model
     "name": "",                # optional default job name
+    "diarization_engine": "sherpa",   # "sherpa" | "pyannote"
 }
+
+
+def _read_runtime_secrets() -> Dict[str, Any]:
+    """Read server-side runtime secrets (not returned to clients / not committed)."""
+    try:
+        if SECRETS_PATH.exists():
+            with open(SECRETS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _write_runtime_secrets(secrets: Dict[str, Any]) -> None:
+    """Write server-side runtime secrets; permissions 600 when possible."""
+    SECRETS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = SECRETS_PATH.with_suffix(".json.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(secrets, f, ensure_ascii=False)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except Exception:
+        pass
+    os.replace(tmp_path, SECRETS_PATH)
+    try:
+        os.chmod(SECRETS_PATH, 0o600)
+    except Exception:
+        pass
+
+
+def get_hf_token() -> str:
+    """Return HF token from env or server-side saved secret; never expose to clients."""
+    return (
+        os.environ.get("HF_TOKEN")
+        or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        or os.environ.get("HUGGINGFACE_HUB_TOKEN")
+        or str(_read_runtime_secrets().get("HF_TOKEN") or _read_runtime_secrets().get("hf_token") or "")
+    ).strip()
+
+
+def get_hf_token_source() -> str:
+    """Return source label only (never token value)."""
+    if os.environ.get("HF_TOKEN"):
+        return "HF_TOKEN env"
+    if os.environ.get("HUGGING_FACE_HUB_TOKEN"):
+        return "HUGGING_FACE_HUB_TOKEN env"
+    if os.environ.get("HUGGINGFACE_HUB_TOKEN"):
+        return "HUGGINGFACE_HUB_TOKEN env"
+    saved = _read_runtime_secrets()
+    if saved.get("HF_TOKEN") or saved.get("hf_token"):
+        return "saved"
+    return ""
+
+
+def set_hf_token(token: str) -> None:
+    """Set HF token in process env + server-side secrets. No token output."""
+    token = (token or "").strip()
+    if not token:
+        raise ValueError("Token is empty")
+    
+    os.environ["HF_TOKEN"] = token
+    os.environ["HUGGING_FACE_HUB_TOKEN"] = token
+    os.environ["HUGGINGFACE_HUB_TOKEN"] = token
+    
+    secrets = _read_runtime_secrets()
+    secrets["HF_TOKEN"] = token
+    secrets.pop("hf_token", None)
+    _write_runtime_secrets(secrets)
+
+
+def clear_hf_token() -> None:
+    """Remove saved token from process env + server-side secrets.
+    
+    Note: if HF_TOKEN was set externally before app start, it cannot be
+    unset from that outer environment, but this app removes its saved value
+    and clears its in-process environment variables.
+    """
+    os.environ.pop("HF_TOKEN", None)
+    os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
+    os.environ.pop("HUGGINGFACE_HUB_TOKEN", None)
+    secrets = _read_runtime_secrets()
+    secrets.pop("HF_TOKEN", None)
+    secrets.pop("hf_token", None)
+    _write_runtime_secrets(secrets)
+
+
+def _restore_saved_hf_token_to_env() -> None:
+    """Load server-side saved token into process env on startup."""
+    if get_hf_token():
+        token = get_hf_token()
+        os.environ.setdefault("HF_TOKEN", token)
+        os.environ.setdefault("HUGGING_FACE_HUB_TOKEN", token)
+        os.environ.setdefault("HUGGINGFACE_HUB_TOKEN", token)
 
 
 def get_app_defaults() -> Dict[str, Any]:
@@ -445,6 +541,9 @@ def save_app_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
         v = overrides["vad_filter"]
         if isinstance(v, str): v = v.lower() in ("1","true","yes","on")
         current["vad_filter"] = bool(v)
+    if "diarization_engine" in overrides:
+        v = (overrides["diarization_engine"] or "sherpa").lower()
+        current["diarization_engine"] = "pyannote" if v in ("pyannote", "pyannote/speaker-diarization-3.1", "pyannote-3.1") else "sherpa"
     if "comments" in overrides:
         current["comments"] = overrides["comments"] or ""
     if "name" in overrides:
@@ -1087,6 +1186,10 @@ def export_to_pdf(text: str, output_path: str) -> None:
         # Last resort: write minimal PDF
         with open(output_path, "wb") as f:
             f.write(b"%PDF-1.4\n% Transcription result\n%%EOF\n")
+
+
+# Load server-side saved HF token into process env on startup
+_restore_saved_hf_token_to_env()
 
 
 @app.route("/")
@@ -1847,6 +1950,13 @@ def rerun_job_stream(job_id: str):
         "diarization_threshold",
         current_settings.get("diarization_threshold", os.environ.get("ALBION_DIARIZATION_THRESHOLD", 0.5)),
     )
+    diarization_engine = (
+        overrides.get("diarization_engine")
+        or current_settings.get("diarization_engine")
+        or get_app_defaults().get("diarization_engine")
+        or os.environ.get("ALBION_DIARIZATION_ENGINE")
+        or "sherpa"
+    )
     try:
         diarization_threshold = float(diarization_threshold if diarization_threshold not in (None, "") else 0.5)
     except (TypeError, ValueError):
@@ -1867,6 +1977,7 @@ def rerun_job_stream(job_id: str):
         "comments": comments,
         "num_speakers": num_speakers,
         "diarization_threshold": diarization_threshold,
+        "diarization_engine": diarization_engine,
     })
     
     update_job(
@@ -1917,6 +2028,7 @@ def rerun_job_stream(job_id: str):
                     transcription_segments,
                     num_clusters=num_speakers,
                     threshold=diarization_threshold,
+                    engine=diarization_engine,
                 )
                 if speaker_text:
                     full_text = speaker_text
@@ -2335,10 +2447,12 @@ def list_transcriptions():
 
 @app.route("/api/settings", methods=["GET"])
 def read_app_settings():
-    """Return app-wide default transcription settings."""
+    """Return app-wide default transcription settings + secret status (not token value)."""
     return jsonify({
-        "settings": get_app_defaults(),
+        "settings": get_app_defaults(),   # no secrets
         "defaults": DEFAULT_SETTINGS,
+        "hf_token_set": bool(get_hf_token()),
+        "hf_token_source": get_hf_token_source(),   # label only; never token value
     })
 
 
@@ -2356,6 +2470,43 @@ def write_app_settings():
         payload = payload["settings"]
     saved = save_app_defaults(payload)
     return jsonify({"settings": saved})
+
+
+@app.route("/api/settings/hf-token", methods=["POST"])
+def save_hf_token():
+    """Save Hugging Face token server-side. Token is never returned or logged."""
+    if request.is_json:
+        payload = request.get_json(silent=True) or {}
+    else:
+        payload = request.form.to_dict() if request.form else {}
+    
+    token = (payload.get("token") or payload.get("hf_token") or payload.get("HF_TOKEN") or "").strip()
+    if not token:
+        abort(400, "Token is empty")
+    
+    try:
+        set_hf_token(token)
+    except Exception:
+        # Deliberately no exception details containing secret
+        abort(500, "Could not save token")
+    
+    return jsonify({
+        "hf_token_set": bool(get_hf_token()),
+        "hf_token_source": get_hf_token_source(),
+    })
+
+
+@app.route("/api/settings/hf-token/clear", methods=["POST", "DELETE"])
+def clear_hf_token_route():
+    """Clear Hugging Face token from app + process environment + saved secrets."""
+    clear_hf_token()
+    return jsonify({"hf_token_set": bool(get_hf_token()), "hf_token_source": get_hf_token_source()})
+
+
+@app.route("/api/settings/hf-token/status", methods=["GET"])
+def hf_token_status():
+    """Return whether token is set + source label only."""
+    return jsonify({"hf_token_set": bool(get_hf_token()), "hf_token_source": get_hf_token_source()})
 
 
 @app.route("/api/models", methods=["GET"])

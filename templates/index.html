@@ -550,6 +550,36 @@
                 <label for="app-setting-vad">VAD (фильтр шума/пауз)</label>
             </div>
             
+            <div class="form-group select-wrapper">
+                <label>Движок diarization</label>
+                <select id="app-setting-diarization-engine">
+                    <option value="sherpa">sherpa-onnx</option>
+                    <option value="pyannote">pyannote/speaker-diarization-3.1</option>
+                </select>
+            </div>
+            
+            <hr style="border:none;border-top:1px solid #eee;margin:18px 0;">
+            
+            <!-- Hugging Face token (secret; saved server-side, never returned) -->
+            <div class="form-group">
+                <label>Hugging Face token</label>
+                <input type="password" id="app-setting-hf-token" autocomplete="off" spellcheck="false"
+                    placeholder="hf_..." value="">
+                <div style="margin-top:6px;font-size:11px;color:#777;">
+                    Для `pyannote/speaker-diarization-3.1` и закрытых моделей. Read token; примите условия модели. Не сохраняется в Git.
+                </div>
+            </div>
+            <div style="display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap;">
+                <!-- Separate token action button -->
+                <button class="btn btn-secondary btn-small" id="app-setting-hf-token-save" type="button">
+                    Сохранить HF token
+                </button>
+                <button class="btn btn-secondary btn-small" id="app-setting-hf-token-clear" type="button">
+                    Удалить token
+                </button>
+                <span id="app-setting-hf-token-status" style="font-size:11px;color:#666;"></span>
+            </div>
+            
             <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:20px;flex-wrap:wrap;">
                 <button class="btn btn-secondary" id="app-setting-cancel" type="button">Отмена</button>
                 <button class="btn btn-primary" id="app-setting-save" type="button">Сохранить по умолчанию</button>
@@ -730,6 +760,16 @@
                 setVal('app-setting-device', s.device || 'cuda');
                 setVal('app-setting-compute-type', s.compute_type || 'float32');
                 setChecked('app-setting-vad', s.vad_filter !== false);
+                setVal('app-setting-diarization-engine', s.diarization_engine || 'sherpa');
+                
+                // Hugging Face token - never prefill secret; show only whether set
+                setVal('app-setting-hf-token', '');
+                const hfStatus = document.getElementById('app-setting-hf-token-status');
+                if (hfStatus) {
+                    hfStatus.textContent = data.hf_token_set
+                        ? ('Токен задан' + (data.hf_token_source ? ' · ' + data.hf_token_source : ''))
+                        : 'Токен не задан';
+                }
                 
                 fillSelectOptions('app-setting-whisper-model', whisperModels, s.model || 'large-v3');
                 fillSelectOptions('app-setting-ollama-model', ollamaModels, s.ollama_model || '');
@@ -740,6 +780,52 @@
         }
 
         function closeAppSettings() { document.getElementById('app-settings-modal')?.classList.add('hidden'); }
+
+        async function saveHfToken() {
+            const tokenField = document.getElementById('app-setting-hf-token');
+            const status = document.getElementById('app-setting-hf-token-status');
+            const token = (tokenField?.value || '').trim();
+            
+            if (!token) {
+                if (status) status.textContent = 'Введите token';
+                showStatus('Введите HF token', 'error');
+                return;
+            }
+            
+            try {
+                const resp = await fetch('/api/settings/hf-token', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ token })   // secret goes only to app server, never logs
+                });
+                let data = null; try { data = await readJsonResponse(resp); } catch (_) { data = null; }
+                if (resp.ok) {
+                    if (tokenField) tokenField.value = '';
+                    if (status) status.textContent = 'Токен сохранён · saved';
+                    showStatus('Hugging Face token сохранён', 'success');
+                } else {
+                    const msg = (data && (data.error || data.description)) || 'Ошибка сохранения token';
+                    if (status) status.textContent = msg;
+                    showStatus(msg, 'error');
+                }
+            } catch (err) {
+                if (status) status.textContent = err.message;
+                showStatus(`Ошибка token: ${err.message}`, 'error');
+            }
+        }
+
+        async function clearHfToken() {
+            const tokenField = document.getElementById('app-setting-hf-token');
+            const status = document.getElementById('app-setting-hf-token-status');
+            try {
+                const resp = await fetch('/api/settings/hf-token/clear', { method: 'POST' });
+                if (resp.ok) {
+                    if (tokenField) tokenField.value = '';
+                    if (status) status.textContent = 'Токен не задан';
+                    showStatus('Hugging Face token удалён', 'success');
+                } else showStatus('Не удалось удалить token', 'error');
+            } catch (err) { showStatus(`Ошибка удаления token: ${err.message}`, 'error'); }
+        }
 
         async function saveAppSettings() {
             const payload = {
@@ -753,6 +839,7 @@
                 device: getVal('app-setting-device') || 'cuda',
                 compute_type: getVal('app-setting-compute-type') || 'float32',
                 vad_filter: !!document.getElementById('app-setting-vad')?.checked,
+                diarization_engine: getVal('app-setting-diarization-engine') || 'sherpa',
             };
             
             try {
@@ -1271,6 +1358,8 @@
         document.getElementById('app-settings')?.addEventListener('click', openAppSettings);
         document.getElementById('app-setting-cancel')?.addEventListener('click', closeAppSettings);
         document.getElementById('app-setting-save')?.addEventListener('click', saveAppSettings);
+        document.getElementById('app-setting-hf-token-save')?.addEventListener('click', saveHfToken);   // separate token button
+        document.getElementById('app-setting-hf-token-clear')?.addEventListener('click', clearHfToken);
         document.getElementById('app-setting-model-type')?.addEventListener('change', updateAppSettingsModelVisibility);
         document.querySelector('#app-settings-modal .modal-backdrop')?.addEventListener('click', closeAppSettings);
         document.querySelector('#job-settings-modal .modal-backdrop')?.addEventListener('click', closeJobSettings);

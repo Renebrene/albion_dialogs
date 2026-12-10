@@ -39,6 +39,12 @@ _diarizer = None
 _diarizer_key = None
 _diarizer_failed = False
 
+# Optional pyannote diarization backend
+_pyannote_diarizer = None
+_pyannote_device = None
+
+PYANNOTE_MODEL = "pyannote/speaker-diarization-3.1"
+
 
 def _download(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -132,6 +138,106 @@ def get_diarizer(
     except Exception:
         _diarizer_failed = True
         return None
+
+
+def _speaker_to_int(label: Any, mapping: Dict[Any, int]) -> int:
+    """Convert diarization speaker label (SPEAKER_00, SPEAKER_1, str, int) to int."""
+    if isinstance(label, int):
+        return label
+    s = str(label)
+    if s.isdigit():
+        return int(s)
+    tail = s.rsplit("_", 1)[-1]
+    if tail.isdigit():
+        return int(tail)
+    if label not in mapping:
+        mapping[label] = len(mapping)
+    return mapping[label]
+
+
+def get_pyannote_diarizer():
+    """Return cached pyannote `speaker-diarization-3.1` pipeline or None."""
+    global _pyannote_diarizer, _pyannote_device
+    
+    if _pyannote_diarizer is not None:
+        return _pyannote_diarizer
+    
+    token = (
+        os.environ.get("HF_TOKEN")
+        or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        or os.environ.get("HUGGINGFACE_HUB_TOKEN")
+    )
+    if not token:
+        return None
+    
+    try:
+        import torch
+        from pyannote.audio import Pipeline
+        
+        pipeline = Pipeline.from_pretrained(PYANNOTE_MODEL, token=token)
+        if pipeline is None:
+            return None
+        
+        device_name = os.environ.get("ALBION_DIARIZATION_DEVICE", "cpu").lower()
+        if device_name in ("cuda", "gpu") and torch.cuda.is_available():
+            pipeline.to(torch.device("cuda"))
+            _pyannote_device = "cuda"
+        else:
+            pipeline.to(torch.device("cpu"))
+            _pyannote_device = "cpu"
+        
+        _pyannote_diarizer = pipeline
+        return _pyannote_diarizer
+    except Exception as e:
+        # Honest diagnostic; no token value printed
+        print(f"Pyannote diarization unavailable: {type(e).__name__}: {str(e)[:500]}")
+        return None
+
+
+def get_pyannote_spans(
+    audio_path: str,
+    num_clusters: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Return speaker spans using pyannote speaker-diarization-3.1."""
+    pipeline = get_pyannote_diarizer()
+    if pipeline is None:
+        return []
+    
+    try:
+        import numpy as np
+        import torch
+        import faster_whisper
+        
+        samples = faster_whisper.decode_audio(audio_path, sampling_rate=16000)
+        if samples is None or len(samples) == 0:
+            return []
+        
+        waveform = torch.from_numpy(np.asarray(samples, dtype=np.float32)).unsqueeze(0)
+        call_kwargs = {}
+        if num_clusters is not None and int(num_clusters) > 0:
+            call_kwargs["num_speakers"] = int(num_clusters)
+        
+        result = pipeline({"waveform": waveform, "sample_rate": 16000}, **call_kwargs)
+        
+        if hasattr(result, "speaker_diarization"):
+            annotation = result.speaker_diarization
+        else:
+            annotation = result
+        
+        spans = []
+        speaker_mapping = {}
+        
+        # pyannote Annotation.itertracks(yield_label=True) -> (segment, speaker)
+        for turn, speaker in annotation.itertracks(yield_label=True):
+            spans.append({
+                "start": float(getattr(turn, "start", 0.0) or 0.0),
+                "end": float(getattr(turn, "end", 0.0) or 0.0),
+                "speaker": _speaker_to_int(speaker, speaker_mapping),
+            })
+        return spans
+    except Exception as e:
+        print(f"Pyannote diarization failed: {type(e).__name__}: {str(e)[:500]}")
+        return []
 
 
 def get_speaker_spans(
@@ -261,11 +367,13 @@ def format_segments_with_speakers(
     threshold: Optional[float] = None,
     min_duration_on: Optional[float] = None,
     min_duration_off: Optional[float] = None,
+    engine: Optional[str] = None,
 ) -> str:
     """Diarize audio + align transcription segments; render speaker-separated transcript.
 
     Returns empty string if diarization can't run; caller should fall back to raw.
     """
+    diarization_engine = (engine or os.environ.get("ALBION_DIARIZATION_ENGINE") or "sherpa").lower()
     if not transcription_segments:
         return ""
     
@@ -283,12 +391,23 @@ def format_segments_with_speakers(
     if not clean_segments:
         return ""
     
-    speaker_spans = get_speaker_spans(
-        audio_path,
-        num_clusters=num_clusters,
-        threshold=threshold,
-        min_duration_on=min_duration_on,
-        min_duration_off=min_duration_off,
-    )
+    if diarization_engine in (
+        "pyannote", "pyannote3.1", "pyannote-3.1", "pyannote_3.1",
+        "pyannote/speaker-diarization-3.1", "speaker-diarization-3.1",
+    ):
+        speaker_spans = get_pyannote_spans(
+            audio_path,
+            num_clusters=num_clusters,
+        )
+    else:
+        speaker_spans = get_speaker_spans(
+            audio_path,
+            num_clusters=num_clusters,
+            threshold=threshold,
+            min_duration_on=min_duration_on,
+            min_duration_off=min_duration_off,
+        )
+    if not speaker_spans:
+        return ""   # no acoustic diarization - caller falls back to raw
     labeled = assign_speakers(clean_segments, speaker_spans)
     return render_speaker_transcript(labeled)

@@ -8,6 +8,13 @@ __pycache__/
 venv/
 env/
 
+# Secrets (tokens / keys) - runtime only, never commit
+.env
+**/.env
+**/.env.*
+**/secrets.json
+**/secrets.*.json
+
 # Runtime state + user data (server stores these on disk, don't commit)
 data/
 uploads/
