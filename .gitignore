@@ -36,3 +36,7 @@ nohup.out
 # Temp
 /tmp/
 .transcribe_tmp/
+
+# Node Playwright tests
+node_modules/
+package-lock.json

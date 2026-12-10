@@ -1,0 +1,18 @@
+{
+  "name": "albion_dialogs",
+  "version": "1.0.0",
+  "description": "**Audio transcription web application** — распознавание речи с помощью Whisper и Ollama.",
+  "main": "index.js",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "playwright": "^1.66.0"
+  }
+}

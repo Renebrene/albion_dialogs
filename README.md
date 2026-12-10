@@ -134,3 +134,31 @@ ALBION_DIARIZATION_EMBEDDING_MODEL="$PWD/models/diarization/3dspeaker_eres2net_l
 - Select **diarization engine = `pyannote/speaker-diarization-3.1`**; or `ALBION_DIARIZATION_ENGINE=pyannote`.
 - Requires `HF_TOKEN` + accepted model terms. `num_speakers` = `num_clusters`; `num_speakers=-1` auto. `diarization_threshold` is sherpa-only.
 - diarization runs CPU by default; `ALBION_DIARIZATION_DEVICE=cuda` optional (watch GPU memory).
+
+### Playwright test `pyannote/speaker-diarization-3.1`
+```bash
+cd albion_dialogs
+npm install playwright
+npx playwright install chromium
+```
+
+**Step 1 — first run, no token yet:**
+```bash
+node tests/test_pyannote_playwright.js
+```
+Playwright opens HF `pyannote/speaker-diarization-3.1`; screenshot `/tmp/pyannote_speaker_diarization_3_1.png`. Persistent browser profile `~/.cache/albion-dialogs-hf-chromium`.  
+**You** log in + accept `pyannote/speaker-diarization-3.1` + linked component terms; create **Read** token `https://huggingface.co/settings/tokens`. Do not paste token into chat/logs/commits.
+
+**Step 2 — real-audio test:**
+```bash
+export HF_TOKEN=hf_...
+export ALBION_TEST_AUDIO=/path/to/real_speech.wav   # one- or multi-speaker real audio
+export ALBION_DIARIZATION_DEVICE=cpu                 # or cuda if VRAM allows
+# export ALBION_ACCEPT_MODEL_TERMS=1                # optional: Playwright tries to click agree/accept
+node tests/test_pyannote_playwright.js
+```
+or `PLAYWRIGHT_HEADLESS=1` for headless; default opens browser for login + terms. 
+
+Output prints real diarization `start/end/speaker`. Failure states distinguish `HF_TOKEN not provided`, HF login/conditions/token, download, CUDA vs CPU.
+
+**Inside app:** paste token in footer **Настройки → Hugging Face token → Сохранить HF token**; select diarization **`pyannote/speaker-diarization-3.1`**; choose `num_speakers`; run transcription. 
