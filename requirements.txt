@@ -9,3 +9,6 @@ psutil
 sherpa-onnx
 
 # System dependency (not pip): ffmpeg + ffprobe
+
+# Optional stronger diarization backend
+pyannote.audio

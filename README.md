@@ -123,3 +123,14 @@ ALBION_DIARIZATION_EMBEDDING_MODEL="$PWD/models/diarization/3dspeaker_eres2net_l
 - `3dspeaker_eres2net_large_16k.onnx` downloaded + smoke-tested; produces larger speaker blocks on sample; **accuracy not guaranteed**, language/domain matching matters.
 - `nemo_en_titanet_large.onnx`, Wespeaker ResNet, CAM++ etc. from sherpa-onnx `speaker-recongition-models` can also be tested.
 - **Stronger `pyannote/speaker-diarization-3.1`, WhisperX + pyannote, NeMo**: install separately; `pyannote/speaker-diarization-3.1` requires HF token + accepting model conditions; no token provided.
+
+### `pyannote/speaker-diarization-3.1` + HF token
+- `pip install pyannote.audio` (also in `requirements.txt`); package `pyannote.audio` **4.2.0** installed + verified import.
+- **App settings (footer → Настройки):** `Hugging Face token`, type `hf_...`, press separate **“Сохранить HF token”**. Clear with **“Удалить token”**.
+- Token is **server-side only**, stored runtime `data/secrets.json`, permissions `600`, **not** returned to browser, **not** written to `settings.json`, **not** printed, **not** committed. `.gitignore` excludes `.env`, `data/`, `secrets.json`.
+- Env alternatives `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `HUGGINGFACE_HUB_TOKEN`.
+- Get token `https://huggingface.co/settings/tokens` (Read); accept `https://huggingface.co/pyannote/speaker-diarization-3.1` + linked component conditions.
+- API `POST /api/settings/hf-token` `{token}`; `POST /api/settings/hf-token/clear`; `GET /api/settings/hf-token/status`; GET `/api/settings` only `hf_token_set`, `hf_token_source`, no secret.
+- Select **diarization engine = `pyannote/speaker-diarization-3.1`**; or `ALBION_DIARIZATION_ENGINE=pyannote`.
+- Requires `HF_TOKEN` + accepted model terms. `num_speakers` = `num_clusters`; `num_speakers=-1` auto. `diarization_threshold` is sherpa-only.
+- diarization runs CPU by default; `ALBION_DIARIZATION_DEVICE=cuda` optional (watch GPU memory).
