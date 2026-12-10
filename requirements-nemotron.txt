@@ -1,0 +1,6 @@
+# Optional separate environment - NVIDIA Nemotron-3-Diarization
+# Do NOT install into the main Faster-Whisper env unless dependencies can coexist.
+# Requires Python 3.12+, ffmpeg, libsndfile1.
+Cython
+packaging
+nemo-toolkit[asr]   # install from NVIDIA-NeMo/Speech source, not assume standard PyPI package

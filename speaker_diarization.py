@@ -177,6 +177,78 @@ def _get_hf_token() -> str:
     return ""
 
 
+def get_nemotron_spans(
+    audio_path: str,
+    num_clusters: Optional[int] = None,   # reserved; Nemotron auto/max configured internally
+) -> List[Dict[str, Any]]:
+    """Return speaker spans using NVIDIA Nemotron-3-Diarization in separate NeMo venv."""
+    import subprocess
+    import tempfile
+    
+    project_dir = PROJECT_DIR
+    worker = project_dir / "nemotron_diarization_worker.py"
+    model_path = Path(os.environ.get(
+        "ALBION_NEMOTRON_MODEL",
+        str(project_dir / "models" / "nemotron_diarization" / "Nemotron-3-Diarization.nemo"),
+    ))
+    
+    nemo_python = Path(os.environ.get(
+        "ALBION_NEMOTRON_PYTHON",
+        str(project_dir / "nemo-speech-venv" / "bin" / "python"),
+    ))
+    # Also check repo-adjacent + common `nemo-speech` runtime
+    if not nemo_python.exists():
+        system_nemo = shutil_which("nemo-speech")
+        if system_nemo:
+            # NeMo-Speech.cpp CLI uses a different interface; don't silently fake it
+            pass
+    if not nemo_python.exists():
+        print("Nemotron diarization unavailable: ALBION_NEMOTRON_PYTHON not found")
+        return []
+    if not model_path.exists():
+        print("Nemotron diarization unavailable: Nemotron-3-Diarization.nemo not found")
+        return []
+    if not worker.exists():
+        print("Nemotron diarization unavailable: worker not found")
+        return []
+    
+    with tempfile.NamedTemporaryFile(prefix="nemotron_spans_", suffix=".json", delete=False) as tmp:
+        output_json = tmp.name
+    
+    try:
+        result = subprocess.run(
+            [str(nemo_python), str(worker), audio_path, str(model_path), output_json],
+            capture_output=True,
+            text=True,
+            timeout=int(os.environ.get("ALBION_NEMOTRON_TIMEOUT", "600")),
+            check=False,
+        )
+        if result.returncode != 0:
+            msg = (result.stderr or result.stdout or "").replace("\n", " ")[:500]
+            print(f"Nemotron diarization failed: {msg}")
+            return []
+        
+        with open(output_json, "r", encoding="utf-8") as f:
+            spans = json.load(f)
+        return spans if isinstance(spans, list) else []
+    except Exception as e:
+        print(f"Nemotron diarization failed: {type(e).__name__}: {str(e)[:500]}")
+        return []
+    finally:
+        try:
+            os.unlink(output_json)
+        except Exception:
+            pass
+
+
+def shutil_which(name: str):
+    try:
+        import shutil
+        return shutil.which(name)
+    except Exception:
+        return None
+
+
 def get_pyannote_diarizer():
     """Return cached pyannote `speaker-diarization-3.1` pipeline or None."""
     global _pyannote_diarizer, _pyannote_device
@@ -410,6 +482,14 @@ def format_segments_with_speakers(
         return ""
     
     if diarization_engine in (
+        "nemotron", "nemotron-3", "nvidia", "nvidia-nemotron-3", "nvidia-nemotron-3-diarization",
+        "nvidia/nemotron-3-diarization", "nemotron-3-diarization",
+    ):
+        speaker_spans = get_nemotron_spans(
+            audio_path,
+            num_clusters=num_clusters,
+        )
+    elif diarization_engine in (
         "pyannote", "pyannote3.1", "pyannote-3.1", "pyannote_3.1",
         "pyannote/speaker-diarization-3.1", "speaker-diarization-3.1",
     ):

@@ -545,7 +545,12 @@ def save_app_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
         current["vad_filter"] = bool(v)
     if "diarization_engine" in overrides:
         v = (overrides["diarization_engine"] or "sherpa").lower()
-        current["diarization_engine"] = "pyannote" if v in ("pyannote", "pyannote/speaker-diarization-3.1", "pyannote-3.1") else "sherpa"
+        if v in ("nemotron", "nvidia", "nvidia-nemotron-3", "nvidia-nemotron-3-diarization", "nvidia/nemotron-3-diarization", "nemotron-3"):
+            current["diarization_engine"] = "nemotron"
+        elif v in ("pyannote", "pyannote/speaker-diarization-3.1", "pyannote-3.1"):
+            current["diarization_engine"] = "pyannote"
+        else:
+            current["diarization_engine"] = "sherpa"
     if "num_speakers" in overrides:
         current["num_speakers"] = _num_speakers_value(overrides["num_speakers"], default=-1)
     if "diarization_threshold" in overrides:

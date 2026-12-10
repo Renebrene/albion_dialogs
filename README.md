@@ -162,3 +162,34 @@ or `PLAYWRIGHT_HEADLESS=1` for headless; default opens browser for login + terms
 Output prints real diarization `start/end/speaker`. Failure states distinguish `HF_TOKEN not provided`, HF login/conditions/token, download, CUDA vs CPU.
 
 **Inside app:** paste token in footer **Настройки → Hugging Face token → Сохранить HF token**; select diarization **`pyannote/speaker-diarization-3.1`**; choose `num_speakers`; run transcription. 
+
+### NVIDIA Nemotron-3-Diarization backend (optional)
+Uses tested **ungated** `nvidia/Nemotron-3-Diarization` + `Nemotron-3-Diarization.nemo`, `SortformerEncLabelModel`, up to 8 speakers, streaming/offline; renders `Спикер 1`, `Спикер 2`, ...
+
+```bash
+# separate venv (main Faster-Whisper env untouched)
+uv venv nemo-speech-venv --python 3.12
+uv pip install --python nemo-speech-venv/bin/python Cython packaging
+uv pip install --python nemo-speech-venv/bin/python '/path/to/NVIDIA-NeMo/Speech[asr]'
+
+mkdir -p models/nemotron_diarization
+python3 - <<'PYEOF'
+from huggingface_hub import hf_hub_download
+hf_hub_download(
+    repo_id='nvidia/Nemotron-3-Diarization',
+    filename='Nemotron-3-Diarization.nemo',
+    local_dir='models/nemotron_diarization',
+)
+PYEOF
+```
+
+```bash
+export ALBION_NEMOTRON_PYTHON="$PWD/nemo-speech-venv/bin/python"
+# optional:
+export ALBION_NEMOTRON_MODEL="$PWD/models/nemotron_diarization/Nemotron-3-Diarization.nemo"
+export ALBION_NEMOTRON_TIMEOUT=600
+```
+Select **diarization engine = `NVIDIA Nemotron-3-Diarization`** (`nemotron`) in app settings. 
+
+**Which repo?** NVIDIA **NeMo-Speech.cpp** lightweight runtime (`nemo-speech diarize`, `nemo-speech transcribe --diarize`) or **NVIDIA NeMo Speech** (`nemo-toolkit[asr]`, `SortformerEncLabelModel`); **not** wrong legacy `nemo-toolkit[asr]` runtime lacking `rope`. 
+**Tested** `nemo-speech-venv`, Python 3.12, NeMo Speech + `.nemo`, `SortformerEncLabelModel`, 60s `часть1`, `speaker_0`, `speaker_1`, `num_speakers` not mapped yet. Accuracy comparison not proven. `num_speakers` currently ignored for `nemotron`.
