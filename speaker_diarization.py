@@ -155,6 +155,28 @@ def _speaker_to_int(label: Any, mapping: Dict[Any, int]) -> int:
     return mapping[label]
 
 
+def _get_hf_token() -> str:
+    """Read HF token from env or server-side app secrets; never print it."""
+    env_token = (
+        os.environ.get("HF_TOKEN")
+        or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        or os.environ.get("HUGGINGFACE_HUB_TOKEN")
+        or ""
+    ).strip()
+    if env_token:
+        return env_token
+    
+    secrets_path = PROJECT_DIR / "data" / "secrets.json"
+    try:
+        if secrets_path.exists():
+            with open(secrets_path, "r", encoding="utf-8") as f:
+                secrets = json.load(f)
+            return str(secrets.get("HF_TOKEN") or secrets.get("hf_token") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def get_pyannote_diarizer():
     """Return cached pyannote `speaker-diarization-3.1` pipeline or None."""
     global _pyannote_diarizer, _pyannote_device
@@ -162,11 +184,7 @@ def get_pyannote_diarizer():
     if _pyannote_diarizer is not None:
         return _pyannote_diarizer
     
-    token = (
-        os.environ.get("HF_TOKEN")
-        or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-        or os.environ.get("HUGGINGFACE_HUB_TOKEN")
-    )
+    token = _get_hf_token()
     if not token:
         return None
     

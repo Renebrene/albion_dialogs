@@ -95,12 +95,23 @@ function findRealTestAudio() {
   const page = await context.newPage();
   
   // ---------- Part 1: open HF page + accept conditions if explicitly allowed ----------
-  await page.goto(MODEL_PAGE, { waitUntil: "commit", timeout: 30000 });   // HF can hang on full DOM; screenshot after render settles
-  await page.waitForTimeout(3000);
-  await page.screenshot({ path: screenshotPath, fullPage: true });
-  console.log("Screenshot saved:", screenshotPath);
+  let hfPageLoaded = false;
+  if (process.env.ALBION_SKIP_HF_PAGE === "1") {
+    console.log("ALBION_SKIP_HF_PAGE=1; skipping HF page rendering, testing model access/download directly.");
+  } else {
+    try {
+      await page.goto(MODEL_PAGE, { waitUntil: "commit", timeout: 30000 });   // HF can hang; test model access directly
+      await page.waitForTimeout(3000);
+      await page.screenshot({ path: screenshotPath, fullPage: true });
+      console.log("Screenshot saved:", screenshotPath);
+      hfPageLoaded = true;
+    } catch (err) {
+      console.warn("HF page could not open in Playwright; falling back to direct token/model test.");
+      console.warn(String(err && err.message ? err.message : err).slice(0, 300));
+    }
+  }
   
-  if (process.env.ALBION_ACCEPT_MODEL_TERMS === "1") {
+  if (process.env.ALBION_ACCEPT_MODEL_TERMS === "1" && hfPageLoaded) {
     await tryCheckAgreementBoxes(page);
     await tryClick(
       page,
@@ -109,6 +120,8 @@ function findRealTestAudio() {
     );
     await page.waitForTimeout(2000);
     await page.screenshot({ path: screenshotPath.replace(/\.png$/, "_after_accept.png"), fullPage: true });
+  } else if (process.env.ALBION_ACCEPT_MODEL_TERMS === "1") {
+    console.log("ALBION_ACCEPT_MODEL_TERMS=1 set, but HF page unavailable; will not click legal acceptance buttons.");
   } else {
     console.log("ALBION_ACCEPT_MODEL_TERMS=1 not set; will not click legal acceptance buttons.");
   }

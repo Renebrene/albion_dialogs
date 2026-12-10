@@ -395,11 +395,13 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "ollama_model": "",
     "language": "ru",
     "device": "cuda",
-    "compute_type": "float32",
+    "compute_type": "int8",
     "vad_filter": True,
     "comments": "",            # optional default comment for model
     "name": "",                # optional default job name
     "diarization_engine": "sherpa",   # "sherpa" | "pyannote"
+    "num_speakers": -1,            # -1 auto; positive int = fixed speaker count
+    "diarization_threshold": 0.5,  # clustering sensitivity (sherpa)
 }
 
 
@@ -536,7 +538,7 @@ def save_app_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
     if "device" in overrides:
         current["device"] = overrides["device"] or "cpu"
     if "compute_type" in overrides:
-        current["compute_type"] = overrides["compute_type"] or "float32"
+        current["compute_type"] = overrides["compute_type"] or "int8"
     if "vad_filter" in overrides:
         v = overrides["vad_filter"]
         if isinstance(v, str): v = v.lower() in ("1","true","yes","on")
@@ -544,6 +546,13 @@ def save_app_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
     if "diarization_engine" in overrides:
         v = (overrides["diarization_engine"] or "sherpa").lower()
         current["diarization_engine"] = "pyannote" if v in ("pyannote", "pyannote/speaker-diarization-3.1", "pyannote-3.1") else "sherpa"
+    if "num_speakers" in overrides:
+        current["num_speakers"] = _num_speakers_value(overrides["num_speakers"], default=-1)
+    if "diarization_threshold" in overrides:
+        try:
+            current["diarization_threshold"] = float(overrides["diarization_threshold"] if overrides["diarization_threshold"] not in (None, "") else 0.5)
+        except (TypeError, ValueError):
+            current["diarization_threshold"] = 0.5
     if "comments" in overrides:
         current["comments"] = overrides["comments"] or ""
     if "name" in overrides:
@@ -1265,7 +1274,7 @@ def uploads():
     # Defaults for per-job settings (app-wide defaults + per-request overrides)
     language = request.form.get("language", app_defaults.get("language", "ru")) or app_defaults.get("language", "ru")
     device = request.form.get("device", app_defaults.get("device", "cuda")) or app_defaults.get("device", "cuda")
-    compute_type = request.form.get("compute_type", app_defaults.get("compute_type", "float32")) or app_defaults.get("compute_type", "float32")
+    compute_type = request.form.get("compute_type", app_defaults.get("compute_type", "int8")) or app_defaults.get("compute_type", "int8")
     vad_filter = request.form.get(
         "vad_filter", str(app_defaults.get("vad_filter", True))
     ).lower() in ("1", "true", "yes", "on")
@@ -1275,6 +1284,16 @@ def uploads():
         "use_ollama", "true" if app_defaults.get("model_type") == "ollama" else "false"
     ).lower() in ("1", "true", "yes", "on")
     comments = request.form.get("comments", app_defaults.get("comments", "")) or ""
+    
+    num_speakers = _num_speakers_value(
+        request.form.get("num_speakers", app_defaults.get("num_speakers", -1)),
+        default=-1,
+    )
+    try:
+        diarization_threshold = float(request.form.get("diarization_threshold", app_defaults.get("diarization_threshold", 0.5)) or 0.5)
+    except (TypeError, ValueError):
+        diarization_threshold = 0.5
+    diarization_engine = request.form.get("diarization_engine", app_defaults.get("diarization_engine", "sherpa")) or "sherpa"
     
     created_jobs = []
     errors = []
@@ -1340,6 +1359,9 @@ def uploads():
                     "vad_filter": vad_filter,
                     "use_ollama": use_ollama,
                     "comments": comments,
+                    "num_speakers": num_speakers,
+                    "diarization_threshold": diarization_threshold,
+                    "diarization_engine": diarization_engine,
                 },
             )
             created_jobs.append(get_job_record(job_id))

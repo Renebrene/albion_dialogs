@@ -84,7 +84,7 @@ Server stores state in `data/albion_dialogs.db` (SQLite); uploaded files in `dat
 - Real-time streaming shows raw segments; final `done` result replaces it with speaker-separated transcript.
 
 ## Jobs + persistence details
-- **Multiple uploads** at once; uploaded jobs are added to list; **auto-start** transcription per file.
+- **Multiple uploads** at once; uploaded jobs are added to list; **no auto-start** - transcription starts only when per-job start is pressed.
 - Per-job name (default = original filename, editable); uploaded file name, upload date+time, size (MB), duration (m:ss).
 - **Pause/start** combined toggle + separate **stop**; per-job pause + stop + restart + re-do with changed settings + comment.
 - **Pause + stop**: partial transcription is output and saved; `stopped` flag; status `stopped`.

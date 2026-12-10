@@ -435,9 +435,9 @@
                 <div class="form-group select-wrapper">
                     <label>Тип вычислений</label>
                     <select id="job-setting-compute-type">
-                        <option value="int8">int8 (быстрее)</option>
+                        <option value="int8" selected>int8 (быстрее)</option>
                         <option value="float16">float16</option>
-                        <option value="float32" selected>float32 (точнее)</option>
+                        <option value="float32">float32 (точнее)</option>
                     </select>
                 </div>
             </div>
@@ -538,7 +538,7 @@
                 <div class="form-group select-wrapper">
                     <label>Тип вычислений</label>
                     <select id="app-setting-compute-type">
-                        <option value="int8">int8 (быстрее)</option>
+                        <option value="int8" selected>int8 (быстрее)</option>
                         <option value="float16">float16</option>
                         <option value="float32">float32 (точнее)</option>
                     </select>
@@ -556,6 +556,17 @@
                     <option value="sherpa">sherpa-onnx</option>
                     <option value="pyannote">pyannote/speaker-diarization-3.1</option>
                 </select>
+            </div>
+            
+            <div class="form-row">
+                <div class="form-group">
+                    <label>Количество спикеров</label>
+                    <input type="number" id="app-setting-num-speakers" min="1" step="1" placeholder="Авто">
+                </div>
+                <div class="form-group">
+                    <label>Порог diarization</label>
+                    <input type="number" id="app-setting-diarization-threshold" min="0.1" max="2" step="0.05" value="0.5">
+                </div>
             </div>
             
             <hr style="border:none;border-top:1px solid #eee;margin:18px 0;">
@@ -758,9 +769,12 @@
                 setVal('app-setting-model-type', s.model_type || 'whisper');
                 setVal('app-setting-language', s.language || 'ru');
                 setVal('app-setting-device', s.device || 'cuda');
-                setVal('app-setting-compute-type', s.compute_type || 'float32');
+                setVal('app-setting-compute-type', s.compute_type || 'int8');
                 setChecked('app-setting-vad', s.vad_filter !== false);
                 setVal('app-setting-diarization-engine', s.diarization_engine || 'sherpa');
+                const appNumSpeakers = s.num_speakers ?? -1;
+                setVal('app-setting-num-speakers', appNumSpeakers === -1 || appNumSpeakers === 0 ? '' : appNumSpeakers);
+                setVal('app-setting-diarization-threshold', s.diarization_threshold ?? 0.5);
                 
                 // Hugging Face token - never prefill secret; show only whether set
                 setVal('app-setting-hf-token', '');
@@ -837,9 +851,11 @@
                 ollama_model: getVal('app-setting-ollama-model') || '',
                 language: getVal('app-setting-language') || 'ru',
                 device: getVal('app-setting-device') || 'cuda',
-                compute_type: getVal('app-setting-compute-type') || 'float32',
+                compute_type: getVal('app-setting-compute-type') || 'int8',
                 vad_filter: !!document.getElementById('app-setting-vad')?.checked,
                 diarization_engine: getVal('app-setting-diarization-engine') || 'sherpa',
+                num_speakers: (() => { const raw=(getVal('app-setting-num-speakers')||'').trim(); return raw==='' ? -1 : Math.max(1, parseInt(raw,10)||-1); })(),
+                diarization_threshold: getVal('app-setting-diarization-threshold') === '' ? 0.5 : (parseFloat(getVal('app-setting-diarization-threshold')) || 0.5),
             };
             
             try {
@@ -1158,11 +1174,7 @@
                     showStatus(msg, errors.length ? 'info' : 'success');
                     await loadJobs();
                     
-                    // Auto-start transcription for each uploaded job
-                    for (const job of created) {
-                        if (!job || !job.id) continue;
-                        await restartJob(job.id);
-                    }
+                    // No auto-start: user presses per-job start / pause-start button.
                 } else {
                     const serverMsg = (data && (data.error || data.description)) || `HTTP ${resp.status}`;
                     showStatus(`Ошибка загрузки: ${serverMsg}`, 'error');
