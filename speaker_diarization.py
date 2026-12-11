@@ -177,33 +177,54 @@ def _get_hf_token() -> str:
     return ""
 
 
+NEMOTRON_MODEL_PATH = PROJECT_DIR / "models" / "nemotron_diarization" / "Nemotron-3-Diarization.nemo"
+NEMOTRON_WORKER = PROJECT_DIR / "nemotron_diarization_worker.py"
+
+
+def nemotron_python() -> Optional[Path]:
+    """Locate the Python interpreter of the separate NeMo-Speech environment."""
+    candidates = []
+    env_python = os.environ.get("ALBION_NEMOTRON_PYTHON")
+    if env_python:
+        candidates.append(Path(env_python))
+    candidates.extend([
+        PROJECT_DIR / "nemo-speech-venv" / "bin" / "python",
+        PROJECT_DIR / ".venv-nemo" / "bin" / "python",
+        Path.home() / "nemo-speech-venv" / "bin" / "python",
+    ])
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def nemotron_status() -> Dict[str, Any]:
+    """Describe whether the Nemotron backend is usable (for UI + diagnostics)."""
+    python_path = nemotron_python()
+    model_path = Path(os.environ.get("ALBION_NEMOTRON_MODEL", str(NEMOTRON_MODEL_PATH)))
+    return {
+        "available": bool(python_path and model_path.exists() and NEMOTRON_WORKER.exists()),
+        "python": str(python_path) if python_path else "",
+        "model": str(model_path) if model_path.exists() else "",
+        "worker": str(NEMOTRON_WORKER) if NEMOTRON_WORKER.exists() else "",
+    }
+
+
 def get_nemotron_spans(
     audio_path: str,
-    num_clusters: Optional[int] = None,   # reserved; Nemotron auto/max configured internally
+    num_clusters: Optional[int] = None,   # reserved; Nemotron detects speakers automatically
 ) -> List[Dict[str, Any]]:
     """Return speaker spans using NVIDIA Nemotron-3-Diarization in separate NeMo venv."""
     import subprocess
     import tempfile
-    
-    project_dir = PROJECT_DIR
-    worker = project_dir / "nemotron_diarization_worker.py"
-    model_path = Path(os.environ.get(
-        "ALBION_NEMOTRON_MODEL",
-        str(project_dir / "models" / "nemotron_diarization" / "Nemotron-3-Diarization.nemo"),
-    ))
-    
-    nemo_python = Path(os.environ.get(
-        "ALBION_NEMOTRON_PYTHON",
-        str(project_dir / "nemo-speech-venv" / "bin" / "python"),
-    ))
-    # Also check repo-adjacent + common `nemo-speech` runtime
-    if not nemo_python.exists():
-        system_nemo = shutil_which("nemo-speech")
-        if system_nemo:
-            # NeMo-Speech.cpp CLI uses a different interface; don't silently fake it
-            pass
-    if not nemo_python.exists():
-        print("Nemotron diarization unavailable: ALBION_NEMOTRON_PYTHON not found")
+
+    worker = NEMOTRON_WORKER
+    model_path = Path(os.environ.get("ALBION_NEMOTRON_MODEL", str(NEMOTRON_MODEL_PATH)))
+    nemo_python = nemotron_python()
+
+    if nemo_python is None:
+        print("Nemotron diarization unavailable: NeMo-Speech Python not found "
+              "(set ALBION_NEMOTRON_PYTHON or create ./nemo-speech-venv)")
         return []
     if not model_path.exists():
         print("Nemotron diarization unavailable: Nemotron-3-Diarization.nemo not found")
@@ -220,7 +241,7 @@ def get_nemotron_spans(
             [str(nemo_python), str(worker), audio_path, str(model_path), output_json],
             capture_output=True,
             text=True,
-            timeout=int(os.environ.get("ALBION_NEMOTRON_TIMEOUT", "600")),
+            timeout=int(os.environ.get("ALBION_NEMOTRON_TIMEOUT", "3600")),
             check=False,
         )
         if result.returncode != 0:
@@ -489,6 +510,15 @@ def format_segments_with_speakers(
             audio_path,
             num_clusters=num_clusters,
         )
+        if not speaker_spans:
+            print("Nemotron returned no spans; falling back to sherpa-onnx")
+            speaker_spans = get_speaker_spans(
+                audio_path,
+                num_clusters=num_clusters,
+                threshold=threshold,
+                min_duration_on=min_duration_on,
+                min_duration_off=min_duration_off,
+            )
     elif diarization_engine in (
         "pyannote", "pyannote3.1", "pyannote-3.1", "pyannote_3.1",
         "pyannote/speaker-diarization-3.1", "speaker-diarization-3.1",

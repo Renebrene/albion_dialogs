@@ -182,7 +182,7 @@ def init_db() -> None:
                 device TEXT NOT NULL DEFAULT 'cpu',
                 compute_type TEXT NOT NULL DEFAULT 'int8',
                 vad_filter INTEGER NOT NULL DEFAULT 1,
-                whisper_model TEXT NOT NULL DEFAULT 'large-v3',
+                whisper_model TEXT NOT NULL DEFAULT 'large-v3-turbo',
                 ollama_model TEXT NOT NULL DEFAULT '',
                 use_ollama INTEGER NOT NULL DEFAULT 0,
                 stopped INTEGER NOT NULL DEFAULT 0,
@@ -239,7 +239,7 @@ def create_job_record(
     device: str = "cpu",
     compute_type: str = "int8",
     vad_filter: bool = True,
-    whisper_model: str = "large-v3",
+    whisper_model: str = "large-v3-turbo",
     ollama_model: str = "",
     use_ollama: bool = False,
     status: str = "running",
@@ -261,7 +261,7 @@ def create_job_record(
             now if status == "running" else None,
             None, "", "", comments or "", language or "auto", device or "cpu",
             compute_type or "int8", 1 if vad_filter else 0,
-            whisper_model or "large-v3", ollama_model or "",
+            whisper_model or "large-v3-turbo", ollama_model or "",
             1 if use_ollama else 0, 0,
             json.dumps(settings or {}, ensure_ascii=False),
         ))
@@ -391,7 +391,7 @@ SECRETS_PATH = DATA_DIR / "secrets.json"   # runtime secrets; NOT committed; nev
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "model_type": "whisper",   # "whisper" | "ollama"
-    "model": "large-v3",       # Whisper model
+    "model": "large-v3-turbo",  # Whisper model (turbo = best long-form Russian result)
     "ollama_model": "",
     "language": "ru",
     "device": "cuda",
@@ -399,10 +399,22 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "vad_filter": True,
     "comments": "",            # optional default comment for model
     "name": "",                # optional default job name
-    "diarization_engine": "sherpa",   # "sherpa" | "pyannote"
+    "diarization_engine": "nemotron",   # "nemotron" | "sherpa" | "pyannote"
     "num_speakers": -1,            # -1 auto; positive int = fixed speaker count
     "diarization_threshold": 0.5,  # clustering sensitivity (sherpa)
 }
+
+
+def _normalize_diarization_engine(value: Any) -> str:
+    """Map UI/env aliases to a canonical diarization engine id."""
+    v = (str(value or "")).lower()
+    if v in ("nemotron", "nemotron-3", "nvidia", "nvidia-nemotron-3",
+             "nvidia-nemotron-3-diarization", "nvidia/nemotron-3-diarization",
+             "nemotron-3-diarization"):
+        return "nemotron"
+    if v in ("pyannote", "pyannote/speaker-diarization-3.1", "pyannote-3.1", "pyannote_3.1"):
+        return "pyannote"
+    return "sherpa"
 
 
 def _read_runtime_secrets() -> Dict[str, Any]:
@@ -528,9 +540,9 @@ def save_app_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(v, str): v = v.lower() in ("1","true","yes","on")
         current["model_type"] = "ollama" if v else "whisper"
     if "model" in overrides:
-        current["model"] = overrides["model"] or "large-v3"
+        current["model"] = overrides["model"] or "large-v3-turbo"
     if "whisper_model" in overrides:
-        current["model"] = overrides["whisper_model"] or "large-v3"
+        current["model"] = overrides["whisper_model"] or "large-v3-turbo"
     if "ollama_model" in overrides:
         current["ollama_model"] = overrides["ollama_model"] or ""
     if "language" in overrides:
@@ -544,13 +556,7 @@ def save_app_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(v, str): v = v.lower() in ("1","true","yes","on")
         current["vad_filter"] = bool(v)
     if "diarization_engine" in overrides:
-        v = (overrides["diarization_engine"] or "sherpa").lower()
-        if v in ("nemotron", "nvidia", "nvidia-nemotron-3", "nvidia-nemotron-3-diarization", "nvidia/nemotron-3-diarization", "nemotron-3"):
-            current["diarization_engine"] = "nemotron"
-        elif v in ("pyannote", "pyannote/speaker-diarization-3.1", "pyannote-3.1"):
-            current["diarization_engine"] = "pyannote"
-        else:
-            current["diarization_engine"] = "sherpa"
+        current["diarization_engine"] = _normalize_diarization_engine(overrides["diarization_engine"])
     if "num_speakers" in overrides:
         current["num_speakers"] = _num_speakers_value(overrides["num_speakers"], default=-1)
     if "diarization_threshold" in overrides:
@@ -792,7 +798,7 @@ def _unregister_ct2_cancel(model) -> None:
 
 def transcribe_with_whisper(
     audio_path: str,
-    model_size: str = "large-v3",
+    model_size: str = "large-v3-turbo",
     language: Optional[str] = None,
     device: str = "cpu",  # Default to cpu for reliability; user can override to "cuda"
     compute_type: str = "int8",
@@ -986,7 +992,7 @@ def stream_job_segments_process(
 
 def iter_whisper_segments(
     audio_path: str,
-    model_size: str = "large-v3",
+    model_size: str = "large-v3-turbo",
     language: Optional[str] = None,
     device: str = "cpu",
     compute_type: str = "int8",
@@ -1283,7 +1289,7 @@ def uploads():
     vad_filter = request.form.get(
         "vad_filter", str(app_defaults.get("vad_filter", True))
     ).lower() in ("1", "true", "yes", "on")
-    model_size = request.form.get("model", app_defaults.get("model", "large-v3")) or app_defaults.get("model", "large-v3")
+    model_size = request.form.get("model", app_defaults.get("model", "large-v3-turbo")) or app_defaults.get("model", "large-v3-turbo")
     ollama_model = request.form.get("ollama_model", app_defaults.get("ollama_model", "")) or ""
     use_ollama = request.form.get(
         "use_ollama", "true" if app_defaults.get("model_type") == "ollama" else "false"
@@ -1298,7 +1304,9 @@ def uploads():
         diarization_threshold = float(request.form.get("diarization_threshold", app_defaults.get("diarization_threshold", 0.5)) or 0.5)
     except (TypeError, ValueError):
         diarization_threshold = 0.5
-    diarization_engine = request.form.get("diarization_engine", app_defaults.get("diarization_engine", "sherpa")) or "sherpa"
+    diarization_engine = _normalize_diarization_engine(
+        request.form.get("diarization_engine", app_defaults.get("diarization_engine", "nemotron"))
+    )
     
     created_jobs = []
     errors = []
@@ -1396,7 +1404,7 @@ def transcribe():
             abort(400, f"File type not allowed. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
         
         # Get form parameters
-        model_size = request.form.get("model", "large-v3")
+        model_size = request.form.get("model", "large-v3-turbo")
         language = request.form.get("language", None)
         device = request.form.get("device", "cuda")
         compute_type = request.form.get("compute_type", "int8")
@@ -1777,13 +1785,21 @@ def transcribe_stream():
         abort(400, f"File type not allowed. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
     
     # Parameters
-    model_size = request.form.get("model", "large-v3")
+    model_size = request.form.get("model", "large-v3-turbo")
     language = request.form.get("language", None)
     device = request.form.get("device", "cpu")
     compute_type = request.form.get("compute_type", "int8")
     vad_filter = request.form.get("vad_filter", "true").lower() == "true"
     comments = request.form.get("comments", "")
     job_name = (request.form.get("job_name") or request.form.get("name") or "").strip()
+    num_speakers = _num_speakers_value(request.form.get("num_speakers", -1), default=-1)
+    try:
+        diarization_threshold = float(request.form.get("diarization_threshold", 0.5) or 0.5)
+    except (TypeError, ValueError):
+        diarization_threshold = 0.5
+    diarization_engine = _normalize_diarization_engine(
+        request.form.get("diarization_engine", get_app_defaults().get("diarization_engine", "nemotron"))
+    )
     
     if language in (None, "", "auto"):
         language = None
@@ -1841,6 +1857,9 @@ def transcribe_stream():
             "vad_filter": vad_filter,
             "comments": comments,
             "streaming": True,
+            "num_speakers": num_speakers,
+            "diarization_threshold": diarization_threshold,
+            "diarization_engine": diarization_engine,
         },
     )
     
@@ -1879,7 +1898,13 @@ def transcribe_stream():
             full_text = raw_full_text
             try:
                 from speaker_diarization import format_segments_with_speakers
-                speaker_text = format_segments_with_speakers(str(file_path), transcription_segments)
+                speaker_text = format_segments_with_speakers(
+                    str(file_path),
+                    transcription_segments,
+                    num_clusters=num_speakers,
+                    threshold=diarization_threshold,
+                    engine=diarization_engine,
+                )
                 if speaker_text:
                     full_text = speaker_text
             except Exception as diar_err:
@@ -1967,7 +1992,7 @@ def rerun_job_stream(job_id: str):
         vad_filter = vad_filter.lower() in ("1", "true", "yes", "on")
     vad_filter = bool(vad_filter)
     
-    model_size = overrides.get("model") or overrides.get("whisper_model") or job.get("whisper_model") or "large-v3"
+    model_size = overrides.get("model") or overrides.get("whisper_model") or job.get("whisper_model") or "large-v3-turbo"
     
     num_speakers = _num_speakers_value(
         overrides.get("num_speakers", current_settings.get("num_speakers", -1)),
@@ -1977,12 +2002,12 @@ def rerun_job_stream(job_id: str):
         "diarization_threshold",
         current_settings.get("diarization_threshold", os.environ.get("ALBION_DIARIZATION_THRESHOLD", 0.5)),
     )
-    diarization_engine = (
+    diarization_engine = _normalize_diarization_engine(
         overrides.get("diarization_engine")
         or current_settings.get("diarization_engine")
         or get_app_defaults().get("diarization_engine")
         or os.environ.get("ALBION_DIARIZATION_ENGINE")
-        or "sherpa"
+        or "nemotron"
     )
     try:
         diarization_threshold = float(diarization_threshold if diarization_threshold not in (None, "") else 0.5)
@@ -2134,7 +2159,7 @@ def rerun_job(job_id: str):
         overrides.get("model")
         or overrides.get("whisper_model")
         or job.get("whisper_model")
-        or "large-v3"
+        or "large-v3-turbo"
     )
     ollama_model = overrides.get("ollama_model") or job.get("ollama_model") or ""
     
@@ -2269,7 +2294,7 @@ def update_job_settings(job_id: str):
             v = v.lower() in ("1", "true", "yes", "on")
         fields["vad_filter"] = bool(v)
     if "model" in payload or "whisper_model" in payload:
-        fields["whisper_model"] = payload.get("model") or payload.get("whisper_model") or "large-v3"
+        fields["whisper_model"] = payload.get("model") or payload.get("whisper_model") or "large-v3-turbo"
     if "ollama_model" in payload:
         fields["ollama_model"] = payload.get("ollama_model") or ""
     if "use_ollama" in payload:
@@ -2280,6 +2305,11 @@ def update_job_settings(job_id: str):
     
     # Diarization / speaker-output settings
     settings_changed = False
+    if "diarization_engine" in payload:
+        current_settings["diarization_engine"] = _normalize_diarization_engine(
+            payload.get("diarization_engine")
+        )
+        settings_changed = True
     for key in ("num_speakers", "diarization_threshold"):
         if key not in payload:
             continue
@@ -2433,7 +2463,7 @@ def system_status():
         running = active_count - paused
     
     # Determine current model
-    model_name = "large-v3"
+    model_name = "large-v3-turbo"
     try:
         records = list_job_records(limit=1)
         if records:
@@ -2539,10 +2569,22 @@ def hf_token_status():
 @app.route("/api/models", methods=["GET"])
 def get_models():
     """API endpoint to get available models."""
+    try:
+        from speaker_diarization import nemotron_status
+        nemotron = nemotron_status()
+    except Exception:
+        nemotron = {"available": False}
     return jsonify({
         "whisper_models": WHISPER_MODELS,
         "ollama_models": get_ollama_models(),
         "device": "cuda" if torch.cuda.is_available() else "cpu",
+        "default_whisper_model": "large-v3-turbo",
+        "default_diarization_engine": "nemotron",
+        "diarization_engines": {
+            "nemotron": nemotron,
+            "sherpa": {"available": True},
+            "pyannote": {"available": True},
+        },
     })
 
 

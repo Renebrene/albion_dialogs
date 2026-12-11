@@ -40,3 +40,7 @@ nohup.out
 # Node Playwright tests
 node_modules/
 package-lock.json
+
+# NVIDIA NeMo-Speech runtime (separate env, huge)
+nemo-speech-venv/
+.venv-nemo/

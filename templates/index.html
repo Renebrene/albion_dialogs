@@ -356,7 +356,7 @@
 
         <!-- ============ IV. Sticky footer ============ -->
         <footer class="app-footer sticky-footer" id="app-footer">
-            <span class="footer-item"><span class="label">Модель:</span> <span id="footer-model">large-v3</span></span>
+            <span class="footer-item"><span class="label">Модель:</span> <span id="footer-model">large-v3-turbo</span></span>
             <span class="footer-item"><span class="label">Загрузка системы:</span> <span id="footer-load">CPU 0% · RAM 0% · GPU —</span></span>
             <span class="footer-item"><span class="label">Статус работы:</span> <span id="footer-status">готов к работе</span></span>
             <span class="footer-spacer"></span>
@@ -395,7 +395,7 @@
                 <label>Модель Whisper</label>
                 <select id="job-setting-whisper-model">
                     {% for m in whisper_models %}
-                    <option value="{{ m }}" {% if m == 'large-v3' %}selected{% endif %}>{{ m }}</option>
+                    <option value="{{ m }}" {% if m == 'large-v3-turbo' %}selected{% endif %}>{{ m }}</option>
                     {% endfor %}
                 </select>
             </div>
@@ -446,6 +446,18 @@
                 <input type="checkbox" id="job-setting-vad" checked>
                 <label for="job-setting-vad">VAD (фильтр шума/пауз)</label>
             </div>
+            
+            <div class="form-group select-wrapper">
+                <label>Движок diarization</label>
+                <select id="job-setting-diarization-engine">
+                    <option value="nemotron">NVIDIA Nemotron-3 (авто, до 8 спикеров)</option>
+                    <option value="sherpa">sherpa-onnx (ручное число спикеров)</option>
+                    <option value="pyannote">pyannote 3.1 (нужен HF-токен)</option>
+                </select>
+            </div>
+            <p id="job-setting-nemotron-hint" style="font-size:12px;color:#666;margin:0 0 10px;">
+                Nemotron определяет спикеров автоматически: «Количество спикеров» и «Порог» для него не используются.
+            </p>
             
             <div class="form-row">
                 <div class="form-group">
@@ -553,10 +565,13 @@
             <div class="form-group select-wrapper">
                 <label>Движок diarization</label>
                 <select id="app-setting-diarization-engine">
-                    <option value="sherpa">sherpa-onnx</option>
-                    <option value="pyannote">pyannote/speaker-diarization-3.1</option>
-                    <option value="nemotron">NVIDIA Nemotron-3-Diarization</option>
+                    <option value="nemotron">NVIDIA Nemotron-3 (авто, до 8 спикеров) — рекомендуется</option>
+                    <option value="sherpa">sherpa-onnx (ручное число спикеров)</option>
+                    <option value="pyannote">pyannote 3.1 (нужен HF-токен)</option>
                 </select>
+                <p id="app-setting-nemotron-hint" style="font-size:12px;color:#666;margin:6px 0 0;">
+                    Nemotron сам определяет число спикеров: поля «Количество спикеров» и «Порог» для него не используются.
+                </p>
             </div>
             
             <div class="form-row">
@@ -772,7 +787,8 @@
                 setVal('app-setting-device', s.device || 'cuda');
                 setVal('app-setting-compute-type', s.compute_type || 'int8');
                 setChecked('app-setting-vad', s.vad_filter !== false);
-                setVal('app-setting-diarization-engine', s.diarization_engine || 'sherpa');
+                setVal('app-setting-diarization-engine', s.diarization_engine || 'nemotron');
+                updateDiarizationFieldState('app-setting');
                 const appNumSpeakers = s.num_speakers ?? -1;
                 setVal('app-setting-num-speakers', appNumSpeakers === -1 || appNumSpeakers === 0 ? '' : appNumSpeakers);
                 setVal('app-setting-diarization-threshold', s.diarization_threshold ?? 0.5);
@@ -786,7 +802,7 @@
                         : 'Токен не задан';
                 }
                 
-                fillSelectOptions('app-setting-whisper-model', whisperModels, s.model || 'large-v3');
+                fillSelectOptions('app-setting-whisper-model', whisperModels, s.model || 'large-v3-turbo');
                 fillSelectOptions('app-setting-ollama-model', ollamaModels, s.ollama_model || '');
                 
                 updateAppSettingsModelVisibility();
@@ -847,14 +863,14 @@
                 name: (getVal('app-setting-name') || '').trim(),
                 comments: getVal('app-setting-comments') || '',
                 model_type: getVal('app-setting-model-type') || 'whisper',
-                model: getVal('app-setting-whisper-model') || 'large-v3',
-                whisper_model: getVal('app-setting-whisper-model') || 'large-v3',
+                model: getVal('app-setting-whisper-model') || 'large-v3-turbo',
+                whisper_model: getVal('app-setting-whisper-model') || 'large-v3-turbo',
                 ollama_model: getVal('app-setting-ollama-model') || '',
                 language: getVal('app-setting-language') || 'ru',
                 device: getVal('app-setting-device') || 'cuda',
                 compute_type: getVal('app-setting-compute-type') || 'int8',
                 vad_filter: !!document.getElementById('app-setting-vad')?.checked,
-                diarization_engine: getVal('app-setting-diarization-engine') || 'sherpa',
+                diarization_engine: getVal('app-setting-diarization-engine') || 'nemotron',
                 num_speakers: (() => { const raw=(getVal('app-setting-num-speakers')||'').trim(); return raw==='' ? -1 : Math.max(1, parseInt(raw,10)||-1); })(),
                 diarization_threshold: getVal('app-setting-diarization-threshold') === '' ? 0.5 : (parseFloat(getVal('app-setting-diarization-threshold')) || 0.5),
             };
@@ -884,7 +900,22 @@
                     // refresh options
                     ollamaSel.innerHTML = models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
                 }
+                updateNemotronAvailability();
             } catch (err) { console.error('loadModels error:', err); }
+        }
+
+        function updateNemotronAvailability() {
+            const info = availableModels?.diarization_engines?.nemotron;
+            const isAvailable = info ? info.available !== false : true;
+            ['app-setting-diarization-engine', 'job-setting-diarization-engine'].forEach(id => {
+                const sel = document.getElementById(id);
+                if (!sel) return;
+                const opt = Array.from(sel.options).find(o => o.value === 'nemotron');
+                if (!opt) return;
+                opt.textContent = isAvailable
+                    ? 'NVIDIA Nemotron-3 (авто, до 8 спикеров) — рекомендуется'
+                    : 'NVIDIA Nemotron-3 — не установлен (будет sherpa-onnx)';
+            });
         }
 
         // ---------- Jobs list ----------
@@ -1202,6 +1233,17 @@
             document.getElementById('job-setting-ollama-wrapper')?.classList.toggle('hidden', type !== 'ollama');
         }
 
+        function updateDiarizationFieldState(prefix) {
+            const engine = getVal(`${prefix}-diarization-engine`) || 'nemotron';
+            const isNemotron = engine === 'nemotron';
+            const numEl = document.getElementById(`${prefix}-num-speakers`);
+            const thrEl = document.getElementById(`${prefix}-diarization-threshold`);
+            if (numEl) numEl.disabled = isNemotron;
+            if (thrEl) thrEl.disabled = isNemotron;
+            const hint = document.getElementById(`${prefix}-nemotron-hint`);
+            if (hint) hint.style.display = isNemotron ? '' : 'none';
+        }
+
         async function openJobSettings(jobId) {
             try {
                 const response = await fetch(`/api/jobs/${jobId}`);
@@ -1224,9 +1266,12 @@
                 const numSpeakers = jobSettings.num_speakers ?? job.num_speakers ?? '';
                 setVal('job-setting-num-speakers', numSpeakers === -1 || numSpeakers === 0 ? '' : numSpeakers);
                 setVal('job-setting-diarization-threshold', jobSettings.diarization_threshold ?? job.diarization_threshold ?? 0.5);
+                setVal('job-setting-diarization-engine',
+                    jobSettings.diarization_engine || job.diarization_engine || 'nemotron');
+                updateDiarizationFieldState('job-setting');
                 
                 // Select model if option exists
-                const wm = job.whisper_model || 'large-v3';
+                const wm = job.whisper_model || 'large-v3-turbo';
                 const wSel = document.getElementById('job-setting-whisper-model');
                 if (wSel && Array.from(wSel.options).some(o => o.value === wm)) wSel.value = wm;
                 const oSel = document.getElementById('job-setting-ollama-model');
@@ -1255,10 +1300,11 @@
                 device: getVal('job-setting-device') || 'cpu',
                 compute_type: getVal('job-setting-compute-type') || 'int8',
                 vad_filter: !!document.getElementById('job-setting-vad')?.checked,
-                model: getVal('job-setting-whisper-model') || 'large-v3',
-                whisper_model: getVal('job-setting-whisper-model') || 'large-v3',
+                model: getVal('job-setting-whisper-model') || 'large-v3-turbo',
+                whisper_model: getVal('job-setting-whisper-model') || 'large-v3-turbo',
                 ollama_model: getVal('job-setting-ollama-model') || '',
                 use_ollama: type === 'ollama',
+                diarization_engine: getVal('job-setting-diarization-engine') || 'nemotron',
                 num_speakers: numSpeakers,            // -1 = auto-detect; positive int = fixed speaker count
                 diarization_threshold: diarizationThreshold,
             };
@@ -1361,6 +1407,7 @@
         document.getElementById('job-setting-save')?.addEventListener('click', () => saveJobSettings(false));
         document.getElementById('job-setting-rerun')?.addEventListener('click', () => saveJobSettings(true));
         document.getElementById('job-setting-model-type')?.addEventListener('change', updateJobSettingsModelVisibility);
+        document.getElementById('job-setting-diarization-engine')?.addEventListener('change', () => updateDiarizationFieldState('job-setting'));
         
         // Footer buttons
         document.getElementById('old-transcriptions')?.addEventListener('click', openOldTranscriptions);
@@ -1374,6 +1421,7 @@
         document.getElementById('app-setting-hf-token-save')?.addEventListener('click', saveHfToken);   // separate token button
         document.getElementById('app-setting-hf-token-clear')?.addEventListener('click', clearHfToken);
         document.getElementById('app-setting-model-type')?.addEventListener('change', updateAppSettingsModelVisibility);
+        document.getElementById('app-setting-diarization-engine')?.addEventListener('change', () => updateDiarizationFieldState('app-setting'));
         document.querySelector('#app-settings-modal .modal-backdrop')?.addEventListener('click', closeAppSettings);
         document.querySelector('#job-settings-modal .modal-backdrop')?.addEventListener('click', closeJobSettings);
         document.addEventListener('keydown', e => { if (e.key === 'Escape') closeJobSettings(); });
@@ -1383,7 +1431,7 @@
             try {
                 const resp = await fetch('/api/system');
                 const d = await resp.json();
-                if (footerModel) footerModel.textContent = d.model || 'large-v3';
+                if (footerModel) footerModel.textContent = d.model || 'large-v3-turbo';
                 let load = `CPU ${d.cpu_percent ?? 0}% · RAM ${d.ram_percent ?? 0}%`;
                 if (d.ram_used_gb != null && d.ram_total_gb != null) load += ` · ${d.ram_used_gb}/${d.ram_total_gb} ГБ`;
                 if (d.gpu) {

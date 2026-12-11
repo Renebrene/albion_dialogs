@@ -166,6 +166,8 @@ Output prints real diarization `start/end/speaker`. Failure states distinguish `
 ### NVIDIA Nemotron-3-Diarization backend (optional)
 Uses tested **ungated** `nvidia/Nemotron-3-Diarization` + `Nemotron-3-Diarization.nemo`, `SortformerEncLabelModel`, up to 8 speakers, streaming/offline; renders `Спикер 1`, `Спикер 2`, ...
 
+**Default backend in this app:** `diarization_engine = nemotron`, `model = large-v3-turbo` (best long-form Russian results in tests on 17- and 48-minute dialogues).
+
 ```bash
 # separate venv (main Faster-Whisper env untouched)
 uv venv nemo-speech-venv --python 3.12
@@ -183,13 +185,14 @@ hf_hub_download(
 PYEOF
 ```
 
+The app auto-detects `./nemo-speech-venv/bin/python`; env overrides:
 ```bash
 export ALBION_NEMOTRON_PYTHON="$PWD/nemo-speech-venv/bin/python"
-# optional:
 export ALBION_NEMOTRON_MODEL="$PWD/models/nemotron_diarization/Nemotron-3-Diarization.nemo"
-export ALBION_NEMOTRON_TIMEOUT=600
+export ALBION_NEMOTRON_TIMEOUT=3600
 ```
-Select **diarization engine = `NVIDIA Nemotron-3-Diarization`** (`nemotron`) in app settings. 
+Select **diarization engine = `NVIDIA Nemotron-3`** in **Настройки по умолчанию** or in per-job **Настройки**. Availability is reported by `/api/models`.
+If the Nemotron runtime is missing, the app logs a warning and falls back to **sherpa-onnx** automatically.
 
 **Which repo?** NVIDIA **NeMo-Speech.cpp** lightweight runtime (`nemo-speech diarize`, `nemo-speech transcribe --diarize`) or **NVIDIA NeMo Speech** (`nemo-toolkit[asr]`, `SortformerEncLabelModel`); **not** wrong legacy `nemo-toolkit[asr]` runtime lacking `rope`. 
-**Tested** `nemo-speech-venv`, Python 3.12, NeMo Speech + `.nemo`, `SortformerEncLabelModel`, 60s `часть1`, `speaker_0`, `speaker_1`, `num_speakers` not mapped yet. Accuracy comparison not proven. `num_speakers` currently ignored for `nemotron`.
+**Tested** `nemo-speech-venv`, Python 3.12, NeMo Speech + `.nemo`, `SortformerEncLabelModel` on full `часть1` (17 min: 4 speakers, 45 s) and `часть2` (48 min: 4 speakers, 136 s). `num_speakers` is ignored for `nemotron` — it detects speakers automatically (up to 8).
