@@ -268,60 +268,79 @@ def prepare_wav_16k_mono(src: str, dst: str) -> str:
 
 # ----------------------------- backends -----------------------------
 
+def _deepfilter_cli():
+    """Find DeepFilterNet CLI (supports separate venv)."""
+    candidates = []
+    env = os.environ.get('ALBION_DEEPFILTER_BIN')
+    if env:
+        candidates.append(Path(env))
+    here = Path(__file__).resolve().parent
+    candidates += [
+        here / '.venv-deepfilter' / 'bin' / 'deepFilter',
+        here / '.venv-deepfilter' / 'bin' / 'deep-filter',
+        Path.home() / '.venv-deepfilter' / 'bin' / 'deepFilter',
+    ]
+    for c in candidates:
+        if c.exists():
+            return [str(c)]
+    from shutil import which
+    for name in ('deepFilter', 'deep-filter'):
+        p = which(name)
+        if p:
+            return [p]
+    py = os.environ.get('ALBION_DEEPFILTER_PYTHON')
+    py_candidates = [Path(py)] if py else []
+    py_candidates += [here / '.venv-deepfilter' / 'bin' / 'python']
+    for p in py_candidates:
+        if p.exists():
+            return [str(p), '-m', 'df.enhance']
+    return None
+
+
 def deepfilter_available() -> bool:
-    try:
-        import df  # noqa: F401
-        return True
-    except Exception:
-        pass
     try:
         from df.enhance import enhance  # noqa: F401
         return True
     except Exception:
-        return False
+        pass
+    return _deepfilter_cli() is not None
 
 
 def denoise_with_deepfilter(src_wav: str, dst_wav: str) -> str:
-    """Denoise with DeepFilterNet. Expects 16k/48k wav; output is wav."""
-    # Try Python API first.
-    try:
-        from df.enhance import enhance, init_df, load_audio, save_audio
-        model, df_state, _ = init_df()
-        audio, _ = load_audio(src_wav, sr=df_state.sr())
-        enhanced = enhance(model, df_state, audio)
-        save_audio(dst_wav, enhanced, df_state.sr())
-        # Ensure 16k mono for whisper/diarization consistency
-        if df_state.sr() != 16000:
-            tmp = dst_wav + '.16k.wav'
-            prepare_wav_16k_mono(dst_wav, tmp)
-            os.replace(tmp, dst_wav)
-        return dst_wav
-    except Exception:
-        # Fallback to CLI
-        pass
-
-    # CLI: deepFilter -o <outdir> <file>
-    out_dir = str(Path(dst_wav).parent)
-    cmd = ['deepFilter', '-o', out_dir, '--output-type', 'wav', src_wav]
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3600)
-    if r.returncode != 0:
-        raise RuntimeError((r.stderr or r.stdout or 'deepFilter failed')[-2000:])
-    # deepFilter writes <name>_DeepFilterNet3.wav (name varies by version)
-    src_name = Path(src_wav).stem
-    candidates = sorted(Path(out_dir).glob(src_name + '*DeepFilter*.wav'), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not candidates:
-        candidates = sorted(Path(out_dir).glob('*DeepFilter*.wav'), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not candidates:
-        raise RuntimeError('deepFilter produced no output file')
-    produced = str(candidates[0])
-    if produced != dst_wav:
-        # normalize to 16k mono expected by our pipeline
+    """Denoise with DeepFilterNet. Output normalized to 16k mono wav."""
+    cli = _deepfilter_cli()
+    if cli:
+        out_dir = str(Path(dst_wav).parent)
+        cmd = cli + ['-o', out_dir, '--output-type', 'wav', src_wav]
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3600)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or 'deepFilter failed')[-2000:])
+        src_name = Path(src_wav).stem
+        candidates = sorted(Path(out_dir).glob(src_name + '*DeepFilter*.wav'), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not candidates:
+            candidates = sorted(Path(out_dir).glob('*DeepFilter*.wav'), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not candidates:
+            cand2 = Path(out_dir) / (src_name + '.wav')
+            if cand2.exists() and str(cand2) != src_wav:
+                candidates = [cand2]
+        if not candidates:
+            raise RuntimeError('DeepFilterNet produced no output file')
+        produced = str(candidates[0])
         prepare_wav_16k_mono(produced, dst_wav)
-        try:
-            if produced != dst_wav:
+        if produced != dst_wav:
+            try:
                 os.unlink(produced)
-        except Exception:
-            pass
+            except Exception:
+                pass
+        return dst_wav
+
+    from df.enhance import enhance, init_df, load_audio, save_audio
+    model, df_state, _ = init_df()
+    audio, _ = load_audio(src_wav, sr=df_state.sr())
+    enhanced = enhance(model, df_state, audio)
+    save_audio(dst_wav, enhanced, df_state.sr())
+    prepare_wav_16k_mono(dst_wav, dst_wav + '.16k.wav')
+    os.replace(dst_wav + '.16k.wav', dst_wav)
     return dst_wav
 
 

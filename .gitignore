@@ -44,3 +44,4 @@ package-lock.json
 # NVIDIA NeMo-Speech runtime (separate env, huge)
 nemo-speech-venv/
 .venv-nemo/
+.venv-deepfilter/
