@@ -13,6 +13,7 @@ Features:
 
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -447,6 +448,94 @@ def _normalize_diarization_engine(value: Any) -> str:
     return "sherpa"
 
 
+# ---------- Strict settings validation (QA P1-2) ----------
+ALLOWED_DEVICES = {"cuda", "cpu"}
+ALLOWED_COMPUTE_TYPES = {"int8", "float16", "float32"}
+MAX_NUM_SPEAKERS = 32
+DIARIZATION_THRESHOLD_MIN = 0.1
+DIARIZATION_THRESHOLD_MAX = 2.0
+
+
+def _strict_diarization_engine(value: Any) -> Optional[str]:
+    """Canonical diarization engine or None when the value is unknown."""
+    v = (str(value or "")).lower().strip()
+    if not v:
+        return None
+    if v == "sherpa":
+        return "sherpa"
+    normalized = _normalize_diarization_engine(v)
+    # _normalize falls back to "sherpa" for anything unknown - detect that case
+    known = (
+        "nemotron", "nemotron-3", "nvidia", "nvidia-nemotron-3",
+        "nvidia-nemotron-3-diarization", "nvidia/nemotron-3-diarization",
+        "nemotron-3-diarization", "pyannote", "pyannote/speaker-diarization-3.1",
+        "pyannote-3.1", "pyannote_3.1",
+    )
+    return normalized if v in known else None
+
+
+def _strict_noise_reduction(value: Any) -> Optional[str]:
+    """Canonical noise-reduction backend or None when the value is unknown."""
+    v = (str(value or "")).lower().strip()
+    if v in ("", "off", "none", "false", "0"):
+        return "off"
+    canonical = _normalize_noise_reduction(v)
+    return canonical if canonical != "off" else None
+
+
+def _validate_whisper_model(value: Any) -> str:
+    v = str(value or "").strip()
+    if v and v not in WHISPER_MODELS:
+        raise ValueError(f"Invalid whisper model: {value!r} (expected one of {WHISPER_MODELS})")
+    return v
+
+
+def _validate_choice(field: str, value: Any, allowed) -> str:
+    v = str(value or "").strip().lower()
+    if v not in allowed:
+        raise ValueError(f"Invalid {field}: {value!r} (expected one of {sorted(allowed)})")
+    return v
+
+
+def _validate_language(value: Any) -> str:
+    v = str(value or "").strip()
+    if v in ("", "auto", "auto-detect", "auto-detected"):
+        return "auto"
+    if not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z]{2,4})?", v):
+        raise ValueError(f"Invalid language: {value!r} (expected 'auto' or ISO code like 'ru')")
+    return v
+
+
+def _validate_num_speakers(value: Any) -> int:
+    if value in (None, "", "auto", "auto-detect"):
+        return -1
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        try:
+            parsed = int(float(value))
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid num_speakers: {value!r} (expected positive integer or 'auto')")
+    if parsed <= 0:
+        return -1
+    if parsed > MAX_NUM_SPEAKERS:
+        raise ValueError(f"Invalid num_speakers: {value!r} (max {MAX_NUM_SPEAKERS})")
+    return parsed
+
+
+def _validate_diarization_threshold(value: Any) -> float:
+    try:
+        t = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid diarization_threshold: {value!r} (expected number)")
+    if not (DIARIZATION_THRESHOLD_MIN <= t <= DIARIZATION_THRESHOLD_MAX):
+        raise ValueError(
+            f"Invalid diarization_threshold: {value!r} "
+            f"(expected between {DIARIZATION_THRESHOLD_MIN} and {DIARIZATION_THRESHOLD_MAX})"
+        )
+    return t
+
+
 def _read_runtime_secrets() -> Dict[str, Any]:
     """Read server-side runtime secrets (not returned to clients / not committed)."""
     try:
@@ -565,37 +654,45 @@ def save_app_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
             current["model_type"] = v
         elif isinstance(v, bool):
             current["model_type"] = "ollama" if v else "whisper"
+        else:
+            raise ValueError(f"Invalid model_type: {v!r} (expected 'whisper' or 'ollama')")
     if "use_ollama" in overrides:
         v = overrides["use_ollama"]
         if isinstance(v, str): v = v.lower() in ("1","true","yes","on")
         current["model_type"] = "ollama" if v else "whisper"
     if "model" in overrides:
-        current["model"] = overrides["model"] or "large-v3-turbo"
+        current["model"] = _validate_whisper_model(overrides["model"]) or "large-v3-turbo"
     if "whisper_model" in overrides:
-        current["model"] = overrides["whisper_model"] or "large-v3-turbo"
+        current["model"] = _validate_whisper_model(overrides["whisper_model"]) or "large-v3-turbo"
     if "ollama_model" in overrides:
         current["ollama_model"] = overrides["ollama_model"] or ""
     if "language" in overrides:
-        current["language"] = overrides["language"] or "auto"
+        current["language"] = _validate_language(overrides["language"])
     if "device" in overrides:
-        current["device"] = overrides["device"] or "cpu"
+        v = str(overrides["device"] or "").strip()
+        current["device"] = _validate_choice("device", v, ALLOWED_DEVICES) if v else "cpu"
     if "compute_type" in overrides:
-        current["compute_type"] = overrides["compute_type"] or "int8"
+        v = str(overrides["compute_type"] or "").strip()
+        current["compute_type"] = _validate_choice("compute_type", v, ALLOWED_COMPUTE_TYPES) if v else "int8"
     if "vad_filter" in overrides:
         v = overrides["vad_filter"]
         if isinstance(v, str): v = v.lower() in ("1","true","yes","on")
         current["vad_filter"] = bool(v)
     if "diarization_engine" in overrides:
-        current["diarization_engine"] = _normalize_diarization_engine(overrides["diarization_engine"])
+        eng = _strict_diarization_engine(overrides["diarization_engine"])
+        if eng is None:
+            raise ValueError(f"Invalid diarization_engine: {overrides['diarization_engine']!r} (expected 'nemotron', 'sherpa' or 'pyannote')")
+        current["diarization_engine"] = eng
     if "num_speakers" in overrides:
-        current["num_speakers"] = _num_speakers_value(overrides["num_speakers"], default=-1)
+        current["num_speakers"] = _validate_num_speakers(overrides["num_speakers"])
     if "diarization_threshold" in overrides:
-        try:
-            current["diarization_threshold"] = float(overrides["diarization_threshold"] if overrides["diarization_threshold"] not in (None, "") else 0.5)
-        except (TypeError, ValueError):
-            current["diarization_threshold"] = 0.5
+        raw_thr = overrides["diarization_threshold"]
+        current["diarization_threshold"] = _validate_diarization_threshold(0.5 if raw_thr in (None, "") else raw_thr)
     if "noise_reduction" in overrides:
-        current["noise_reduction"] = _normalize_noise_reduction(overrides["noise_reduction"])
+        nr = _strict_noise_reduction(overrides["noise_reduction"])
+        if nr is None:
+            raise ValueError(f"Invalid noise_reduction: {overrides['noise_reduction']!r} (expected 'off', 'spectral' or 'deepfilter')")
+        current["noise_reduction"] = nr
     if "comments" in overrides:
         current["comments"] = overrides["comments"] or ""
     if "name" in overrides:
@@ -1342,6 +1439,26 @@ def uploads():
     noise_reduction = _normalize_noise_reduction(
         request.form.get("noise_reduction", app_defaults.get("noise_reduction", "off"))
     )
+    # Strict validation of final effective values (QA P1-2)
+    try:
+        _validate_whisper_model(model_size)
+        _validate_choice("device", device, ALLOWED_DEVICES)
+        _validate_choice("compute_type", compute_type, ALLOWED_COMPUTE_TYPES)
+        _validate_language(language)
+        num_speakers = _validate_num_speakers(num_speakers)
+        diarization_threshold = _validate_diarization_threshold(diarization_threshold)
+        if request.form.get("diarization_engine"):
+            if _strict_diarization_engine(request.form.get("diarization_engine")) is None:
+                raise ValueError(f"Invalid diarization_engine: {request.form.get('diarization_engine')!r}")
+        if request.form.get("noise_reduction"):
+            if _strict_noise_reduction(request.form.get("noise_reduction")) is None:
+                raise ValueError(f"Invalid noise_reduction: {request.form.get('noise_reduction')!r}")
+        if request.form.get("diarization_threshold"):
+            _validate_diarization_threshold(request.form.get("diarization_threshold"))
+        if request.form.get("num_speakers"):
+            _validate_num_speakers(request.form.get("num_speakers"))
+    except ValueError as e:
+        abort(400, str(e))
     
     created_jobs = []
     errors = []
@@ -2079,6 +2196,25 @@ def rerun_job_stream(job_id: str):
         or get_app_defaults().get("noise_reduction")
         or "off"
     )
+    # Strict validation of rerun overrides (QA P1-2)
+    try:
+        _validate_whisper_model(model_size)
+        _validate_choice("device", device, ALLOWED_DEVICES)
+        _validate_choice("compute_type", compute_type, ALLOWED_COMPUTE_TYPES)
+        if overrides.get("language"):
+            _validate_language(overrides.get("language"))
+        if overrides.get("diarization_engine") and _strict_diarization_engine(overrides.get("diarization_engine")) is None:
+            raise ValueError(f"Invalid diarization_engine: {overrides.get('diarization_engine')!r}")
+        if overrides.get("noise_reduction") and _strict_noise_reduction(overrides.get("noise_reduction")) is None:
+            raise ValueError(f"Invalid noise_reduction: {overrides.get('noise_reduction')!r}")
+        if "num_speakers" in overrides:
+            num_speakers = _validate_num_speakers(overrides.get("num_speakers"))
+        if "diarization_threshold" in overrides:
+            diarization_threshold = _validate_diarization_threshold(
+                0.5 if overrides.get("diarization_threshold") in (None, "") else overrides.get("diarization_threshold")
+            )
+    except ValueError as e:
+        abort(400, str(e))
     
     with JOBS_LOCK:
         if job_id in JOBS:
@@ -2257,6 +2393,27 @@ def rerun_job(job_id: str):
         use_ollama = use_ollama.lower() in ("1", "true", "yes", "on")
     use_ollama = bool(use_ollama)
     
+    # Strict validation of rerun overrides (QA P1-2)
+    try:
+        if not use_ollama:
+            _validate_whisper_model(whisper_model)
+        _validate_choice("device", device, ALLOWED_DEVICES)
+        _validate_choice("compute_type", compute_type, ALLOWED_COMPUTE_TYPES)
+        if overrides.get("language"):
+            _validate_language(overrides.get("language"))
+        if overrides.get("diarization_engine") and _strict_diarization_engine(overrides.get("diarization_engine")) is None:
+            raise ValueError(f"Invalid diarization_engine: {overrides.get('diarization_engine')!r}")
+        if overrides.get("noise_reduction") and _strict_noise_reduction(overrides.get("noise_reduction")) is None:
+            raise ValueError(f"Invalid noise_reduction: {overrides.get('noise_reduction')!r}")
+        if "num_speakers" in overrides:
+            _validate_num_speakers(overrides.get("num_speakers"))
+        if "diarization_threshold" in overrides:
+            _validate_diarization_threshold(
+                0.5 if overrides.get("diarization_threshold") in (None, "") else overrides.get("diarization_threshold")
+            )
+    except ValueError as e:
+        abort(400, str(e))
+    
     # Reject concurrent restart of same job
     with JOBS_LOCK:
         if job_id in JOBS:
@@ -2373,18 +2530,32 @@ def update_job_settings(job_id: str):
     if "comments" in payload:
         fields["comments"] = payload.get("comments") or ""
     if "language" in payload:
-        fields["language"] = payload.get("language") or "auto"
+        try:
+            fields["language"] = _validate_language(payload.get("language"))
+        except ValueError as e:
+            abort(400, str(e))
     if "device" in payload:
-        fields["device"] = payload.get("device") or "cpu"
+        try:
+            fields["device"] = _validate_choice("device", payload.get("device") or "cpu", ALLOWED_DEVICES)
+        except ValueError as e:
+            abort(400, str(e))
     if "compute_type" in payload:
-        fields["compute_type"] = payload.get("compute_type") or "int8"
+        try:
+            fields["compute_type"] = _validate_choice("compute_type", payload.get("compute_type") or "int8", ALLOWED_COMPUTE_TYPES)
+        except ValueError as e:
+            abort(400, str(e))
     if "vad_filter" in payload:
         v = payload.get("vad_filter")
         if isinstance(v, str):
             v = v.lower() in ("1", "true", "yes", "on")
         fields["vad_filter"] = bool(v)
     if "model" in payload or "whisper_model" in payload:
-        fields["whisper_model"] = payload.get("model") or payload.get("whisper_model") or "large-v3-turbo"
+        try:
+            fields["whisper_model"] = _validate_whisper_model(
+                payload.get("model") or payload.get("whisper_model")
+            ) or "large-v3-turbo"
+        except ValueError as e:
+            abort(400, str(e))
     if "ollama_model" in payload:
         fields["ollama_model"] = payload.get("ollama_model") or ""
     if "use_ollama" in payload:
@@ -2396,24 +2567,28 @@ def update_job_settings(job_id: str):
     # Diarization / speaker-output settings
     settings_changed = False
     if "diarization_engine" in payload:
-        current_settings["diarization_engine"] = _normalize_diarization_engine(
-            payload.get("diarization_engine")
-        )
+        eng = _strict_diarization_engine(payload.get("diarization_engine"))
+        if eng is None:
+            abort(400, f"Invalid diarization_engine: {payload.get('diarization_engine')!r} (expected 'nemotron', 'sherpa' or 'pyannote')")
+        current_settings["diarization_engine"] = eng
         settings_changed = True
     if "noise_reduction" in payload:
-        current_settings["noise_reduction"] = _normalize_noise_reduction(payload.get("noise_reduction"))
+        nr = _strict_noise_reduction(payload.get("noise_reduction"))
+        if nr is None:
+            abort(400, f"Invalid noise_reduction: {payload.get('noise_reduction')!r} (expected 'off', 'spectral' or 'deepfilter')")
+        current_settings["noise_reduction"] = nr
         settings_changed = True
     for key in ("num_speakers", "diarization_threshold"):
         if key not in payload:
             continue
         value = payload.get(key)
-        if key == "num_speakers":
-            value = _num_speakers_value(value, default=-1)
-        else:
-            try:
-                value = float(value if value not in (None, "") else 0.5)
-            except (TypeError, ValueError):
-                value = 0.5
+        try:
+            if key == "num_speakers":
+                value = _validate_num_speakers(value)
+            else:
+                value = _validate_diarization_threshold(0.5 if value in (None, "") else value)
+        except ValueError as e:
+            abort(400, str(e))
         current_settings[key] = value
         settings_changed = True
     if settings_changed:
@@ -2618,7 +2793,10 @@ def write_app_settings():
     # Accept nested {"settings": {...}}
     if isinstance(payload.get("settings"), dict):
         payload = payload["settings"]
-    saved = save_app_defaults(payload)
+    try:
+        saved = save_app_defaults(payload)
+    except ValueError as e:
+        abort(400, str(e))
     return jsonify({"settings": saved})
 
 
