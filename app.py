@@ -140,8 +140,10 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
-# Ensure temp directory exists
-TEMP_DIR = Path(tempfile.mkdtemp(prefix="transcribe_"))
+# Ensure temp directory exists.
+# NOTE: deterministic path (not mkdtemp) - spawn worker children re-import this
+# module per job; mkdtemp leaked an empty directory on every import.
+TEMP_DIR = Path(os.environ.get("ALBION_TEMP_DIR", str(Path(tempfile.gettempdir()) / "albion_dialogs_tmp")))
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
 # ---------- Persistent server-side job storage ----------
@@ -357,8 +359,23 @@ def list_transcription_records(limit: int = 500) -> list:
     return [dict(r) for r in rows]
 
 
-# Initialize database on startup
-init_db()
+def _is_worker_child_process() -> bool:
+    """True when this module is re-imported inside a multiprocessing spawn child.
+
+    Spawn children import __mp_main__ (this file) to unpickle the target;
+    top-level startup side effects must not run again there - in particular
+    recover_stale_jobs() would mark currently running jobs as stopped.
+    """
+    try:
+        import multiprocessing as _mp
+        return _mp.current_process().name != "MainProcess"
+    except Exception:
+        return False
+
+
+# Initialize database on startup (main server process only, not spawn workers)
+if not _is_worker_child_process():
+    init_db()
 
 
 def recover_stale_jobs() -> None:
@@ -382,7 +399,9 @@ def recover_stale_jobs() -> None:
         pass
 
 
-recover_stale_jobs()
+# Recovery runs only in the main server process (see _is_worker_child_process)
+if not _is_worker_child_process():
+    recover_stale_jobs()
 
 
 # ---------- Application defaults (server-persisted) ----------
@@ -1555,6 +1574,7 @@ def transcribe():
             result=text,
             finished_at=time.time(),
             stopped=stopped,
+            error="",
         )
         archive_transcription(job_id)
         
@@ -1953,6 +1973,7 @@ def transcribe_stream():
                 result=full_text,
                 finished_at=time.time(),
                 stopped=stopped,
+                error="",
             )
             archive_transcription(job_id)
             yield sse({"type": "done", "text": full_text, "stopped": stopped, "job_id": job_id})
@@ -2156,7 +2177,7 @@ def rerun_job_stream(job_id: str):
             update_job(
                 job_id,
                 status="stopped" if stopped else "completed",
-                result=full_text, finished_at=time.time(), stopped=stopped,
+                result=full_text, finished_at=time.time(), stopped=stopped, error="",
             )
             archive_transcription(job_id)
             yield sse({"type": "done", "text": full_text, "stopped": stopped, "job_id": job_id})
@@ -2320,6 +2341,7 @@ def rerun_job(job_id: str):
         result=text,
         finished_at=time.time(),
         stopped=stopped,
+        error="",
     )
     archive_transcription(job_id)
     
