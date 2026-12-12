@@ -439,6 +439,8 @@ def _normalize_noise_reduction(value: Any) -> str:
 def _normalize_diarization_engine(value: Any) -> str:
     """Map UI/env aliases to a canonical diarization engine id."""
     v = (str(value or "")).lower()
+    if v in ("off", "none", "no", "disabled"):
+        return "off"
     if v in ("nemotron", "nemotron-3", "nvidia", "nvidia-nemotron-3",
              "nvidia-nemotron-3-diarization", "nvidia/nemotron-3-diarization",
              "nemotron-3-diarization"):
@@ -461,6 +463,8 @@ def _strict_diarization_engine(value: Any) -> Optional[str]:
     v = (str(value or "")).lower().strip()
     if not v:
         return None
+    if v in ("off", "none", "no", "disabled"):
+        return "off"
     if v == "sherpa":
         return "sherpa"
     normalized = _normalize_diarization_engine(v)
@@ -935,6 +939,7 @@ def transcribe_with_whisper(
     vad_parameters: Optional[Dict[str, Any]] = None,
     comments: str = "",
     job_id: Optional[str] = None,
+    collect_segments=None,
 ) -> str:
     """Transcribe audio using faster-whisper.
     
@@ -991,6 +996,12 @@ def transcribe_with_whisper(
                 if check_pause_stop(job_id):
                     break   # stop requested - return partial transcription
                 parts.append(segment.text)
+                if collect_segments is not None:
+                    collect_segments.append({
+                        "text": segment.text,
+                        "start": getattr(segment, "start", None),
+                        "end": getattr(segment, "end", None),
+                    })
             
             # Honor stop/pause requested after last segment
             check_pause_stop(job_id)
@@ -2065,21 +2076,26 @@ def transcribe_stream():
                 })
             
             raw_full_text = "".join(full_parts)
-            # Speaker diarization + per-speaker rendering for final output
+            # Speaker diarization + per-speaker rendering for final output.
+            # Skipped when stopped: the user asked to halt now - don't spend
+            # minutes diarizing the whole file to finalize a partial result.
             full_text = raw_full_text
-            try:
-                from speaker_diarization import format_segments_with_speakers
-                speaker_text = format_segments_with_speakers(
-                    audio_for_processing,
-                    transcription_segments,
-                    num_clusters=num_speakers,
-                    threshold=diarization_threshold,
-                    engine=diarization_engine,
-                )
-                if speaker_text:
-                    full_text = speaker_text
-            except Exception as diar_err:
-                app.logger.warning(f"Speaker diarization skipped: {diar_err}")
+            with JOBS_LOCK:
+                stop_requested = bool(JOBS.get(job_id, {}).get("stop"))
+            if not stop_requested:
+                try:
+                    from speaker_diarization import format_segments_with_speakers
+                    speaker_text = format_segments_with_speakers(
+                        audio_for_processing,
+                        transcription_segments,
+                        num_clusters=num_speakers,
+                        threshold=diarization_threshold,
+                        engine=diarization_engine,
+                    )
+                    if speaker_text:
+                        full_text = speaker_text
+                except Exception as diar_err:
+                    app.logger.warning(f"Speaker diarization skipped: {diar_err}")
             
             with JOBS_LOCK:
                 stopped = bool(JOBS.get(job_id, {}).get("stop"))
@@ -2291,21 +2307,26 @@ def rerun_job_stream(job_id: str):
                 })
             
             raw_full_text = "".join(full_parts)
-            # Speaker diarization + per-speaker rendering for final output
+            # Speaker diarization + per-speaker rendering for final output.
+            # Skipped when stopped: the user asked to halt now - don't spend
+            # minutes diarizing the whole file to finalize a partial result.
             full_text = raw_full_text
-            try:
-                from speaker_diarization import format_segments_with_speakers
-                speaker_text = format_segments_with_speakers(
-                    audio_for_processing,
-                    transcription_segments,
-                    num_clusters=num_speakers,
-                    threshold=diarization_threshold,
-                    engine=diarization_engine,
-                )
-                if speaker_text:
-                    full_text = speaker_text
-            except Exception as diar_err:
-                app.logger.warning(f"Speaker diarization skipped: {diar_err}")
+            with JOBS_LOCK:
+                stop_requested = bool(JOBS.get(job_id, {}).get("stop"))
+            if not stop_requested:
+                try:
+                    from speaker_diarization import format_segments_with_speakers
+                    speaker_text = format_segments_with_speakers(
+                        audio_for_processing,
+                        transcription_segments,
+                        num_clusters=num_speakers,
+                        threshold=diarization_threshold,
+                        engine=diarization_engine,
+                    )
+                    if speaker_text:
+                        full_text = speaker_text
+                except Exception as diar_err:
+                    app.logger.warning(f"Speaker diarization skipped: {diar_err}")
             
             with JOBS_LOCK:
                 stopped = bool(JOBS.get(job_id, {}).get("stop"))
@@ -2420,6 +2441,40 @@ def rerun_job(job_id: str):
             abort(409, f"Job already running: {job_id}")
         JOBS[job_id] = {"state": "running", "stop": False, "created": time.time()}
     
+    # Effective diarization/noise settings (sync path parity with streaming)
+    try:
+        _current_settings = json.loads(job.get("settings") or "{}")
+    except Exception:
+        _current_settings = {}
+    if not isinstance(_current_settings, dict):
+        _current_settings = {}
+    _num_speakers = _num_speakers_value(
+        overrides.get("num_speakers", _current_settings.get("num_speakers", -1)), default=-1
+    )
+    if _num_speakers > MAX_NUM_SPEAKERS:
+        _num_speakers = MAX_NUM_SPEAKERS
+    try:
+        _diar_threshold = float(
+            overrides.get("diarization_threshold", _current_settings.get("diarization_threshold", 0.5))
+        )
+    except (TypeError, ValueError):
+        _diar_threshold = 0.5
+    if _diar_threshold != _diar_threshold:  # NaN guard
+        _diar_threshold = 0.5
+    _diar_threshold = min(max(_diar_threshold, DIARIZATION_THRESHOLD_MIN), DIARIZATION_THRESHOLD_MAX)
+    _diar_engine = _normalize_diarization_engine(
+        overrides.get("diarization_engine")
+        or _current_settings.get("diarization_engine")
+        or get_app_defaults().get("diarization_engine")
+        or "nemotron"
+    )
+    _noise_reduction = _normalize_noise_reduction(
+        overrides.get("noise_reduction")
+        or _current_settings.get("noise_reduction")
+        or get_app_defaults().get("noise_reduction")
+        or "off"
+    )
+    
     settings = {
         "model": whisper_model,
         "ollama_model": ollama_model,
@@ -2430,6 +2485,10 @@ def rerun_job(job_id: str):
         "use_ollama": use_ollama,
         "comments": comments,
         "rerun": True,
+        "num_speakers": _num_speakers,
+        "diarization_threshold": _diar_threshold,
+        "diarization_engine": _diar_engine,
+        "noise_reduction": _noise_reduction,
     }
     
     update_job(
@@ -2452,6 +2511,25 @@ def rerun_job(job_id: str):
         settings=settings,
     )
     
+    cleaned_path = None
+    audio_for_processing = stored_path
+    if _noise_reduction and _noise_reduction != "off":
+        try:
+            from denoise_audio import denoise_audio
+            audio_for_processing, cleaned_path = denoise_audio(
+                stored_path, backend=_noise_reduction, work_dir=str(UPLOADS_DIR / "_denoised"))
+        except Exception as denoise_err:
+            app.logger.warning(f"Noise reduction skipped (sync rerun): {denoise_err}")
+            audio_for_processing = stored_path
+            cleaned_path = None
+
+    def _cleanup_cleaned():
+        try:
+            if cleaned_path and os.path.exists(cleaned_path):
+                os.unlink(cleaned_path)
+        except Exception:
+            pass
+
     try:
         if use_ollama:
             if not OLLAMA_AVAILABLE:
@@ -2459,15 +2537,18 @@ def rerun_job(job_id: str):
             if not ollama_model:
                 raise ValueError("Ollama model name required")
             text = transcribe_with_ollama(
-                stored_path,
+                audio_for_processing,
                 ollama_model,
                 language,
                 comments=comments,
                 job_id=job_id,
             )
+            # Ollama path returns plain text without timestamps -> diarization
+            # by overlap is impossible; result stays raw (documented limitation).
         else:
+            collected_segments = []
             text = transcribe_with_whisper(
-                stored_path,
+                audio_for_processing,
                 model_size=whisper_model,
                 language=language,
                 device=device,
@@ -2475,18 +2556,38 @@ def rerun_job(job_id: str):
                 vad_filter=vad_filter,
                 comments=comments,
                 job_id=job_id,
+                collect_segments=collected_segments,
             )
+            with JOBS_LOCK:
+                _stop_requested = bool(JOBS.get(job_id, {}).get("stop"))
+            if not _stop_requested and collected_segments:
+                try:
+                    from speaker_diarization import format_segments_with_speakers
+                    speaker_text = format_segments_with_speakers(
+                        audio_for_processing,
+                        collected_segments,
+                        num_clusters=_num_speakers,
+                        threshold=_diar_threshold,
+                        engine=_diar_engine,
+                    )
+                    if speaker_text:
+                        text = speaker_text
+                except Exception as diar_err:
+                    app.logger.warning(f"Speaker diarization skipped (sync rerun): {diar_err}")
     except HTTPException:
+        _cleanup_cleaned()
         with JOBS_LOCK:
             JOBS.pop(job_id, None)
         update_job(job_id, status="failed", error="Job interrupted", finished_at=time.time())
         raise
     except Exception as e:
+        _cleanup_cleaned()
         error_msg = str(e)
         with JOBS_LOCK:
             JOBS.pop(job_id, None)
         update_job(job_id, status="failed", error=error_msg, finished_at=time.time())
         abort(500, f"Rerun failed: {error_msg}")
+    _cleanup_cleaned()
     
     with JOBS_LOCK:
         stopped = bool(JOBS.get(job_id, {}).get("stop"))

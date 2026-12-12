@@ -138,7 +138,7 @@
                 140px     /* upload date+time */
                 72px      /* size */
                 72px      /* duration */
-                36px      /* settings */
+                176px     /* enhance/diarize toggles */
                 36px      /* save/download */
                 32px;     /* checkbox */
             align-items: center;
@@ -306,9 +306,13 @@
         .checkbox-wrapper label { display: inline; font-weight: normal; margin-bottom: 0; }
 
         @media (max-width: 1100px) {
-            .job-item { grid-template-columns: 28px 12px 90px 1fr 32px 32px 32px; }
+            .job-item { grid-template-columns: 24px 10px 76px minmax(40px, 1fr) 118px 30px 26px; }
             .job-date, .job-size, .job-duration { display: none; }
+            .job-toggle { font-size: 10px; gap: 2px; }
         }
+        .job-toggles { display: flex; gap: 8px; align-items: center; }
+        .job-toggle { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; white-space: nowrap; cursor: pointer; }
+        .job-toggle input { margin: 0; cursor: pointer; }
     </style>
 </head>
 <body>
@@ -348,6 +352,7 @@
             <section class="preview-module" id="preview-section">
                 <div class="module-toolbar">
                     <h3 id="job-preview-title">Результат расшифровки</h3>
+                    <button class="btn btn-secondary btn-small hidden" id="preview-job-settings" type="button">Настройки задания</button>
                 </div>
                 <div id="job-preview-name" class="preview-name"></div>
                 <textarea id="job-preview-result" class="preview-text" readonly placeholder="Результат появится здесь... или в реальном времени"></textarea>
@@ -462,6 +467,7 @@
             <div class="form-group select-wrapper">
                 <label>Движок diarization</label>
                 <select id="job-setting-diarization-engine">
+                    <option value="off">Выкл (без разделения по спикерам)</option>
                     <option value="nemotron">NVIDIA Nemotron-3 (авто, до 8 спикеров)</option>
                     <option value="sherpa">sherpa-onnx (ручное число спикеров)</option>
                     <option value="pyannote">pyannote 3.1 (нужен HF-токен)</option>
@@ -589,6 +595,7 @@
             <div class="form-group select-wrapper">
                 <label>Движок diarization</label>
                 <select id="app-setting-diarization-engine">
+                    <option value="off">Выкл (без разделения по спикерам)</option>
                     <option value="nemotron">NVIDIA Nemotron-3 (авто, до 8 спикеров) — рекомендуется</option>
                     <option value="sherpa">sherpa-onnx (ручное число спикеров)</option>
                     <option value="pyannote">pyannote 3.1 (нужен HF-токен)</option>
@@ -659,6 +666,8 @@
         let selectedJobId = null;
         let selectedForDelete = new Set();
         let settingsJobId = null;
+        let openDownloadJobId = null;   // survives 3s polling re-renders (QA P2-1)
+        let appSettingsCache = {};      // last fetched app-wide defaults
         let availableModels = { whisper_models: [], ollama_models: [] };
         let currentJobId = null;
         let isPaused = false;
@@ -690,7 +699,7 @@
 
         function formatJobDate(ts) {
             if (!ts) return '';
-            return new Date(Number(ts) * 1000).toLocaleString();
+            return new Date(Number(ts) * 1000).toLocaleString('ru-RU');
         }
         function formatSizeMb(bytes) { return (Number(bytes || 0) / (1024 * 1024)).toFixed(2); }
         function formatDuration(sec) {
@@ -800,6 +809,7 @@
                 const resp = await fetch('/api/settings');
                 const data = await resp.json();
                 const s = data.settings || {};
+                appSettingsCache = s;
                 
                 const whisperModels = availableModels.whisper_models || [];
                 const ollamaModels = availableModels.ollama_models || [];
@@ -927,6 +937,11 @@
                     ollamaSel.innerHTML = models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
                 }
                 updateNemotronAvailability();
+                try {
+                    const sr = await fetch('/api/settings');
+                    const sd = await sr.json();
+                    if (sd && sd.settings) appSettingsCache = sd.settings;
+                } catch (_) {}
             } catch (err) { console.error('loadModels error:', err); }
         }
 
@@ -972,6 +987,11 @@
                 const paused = status === 'paused';
                 const active = running || paused;
                 const hasResult = !!job.result_preview;
+                let js = {};
+                try { js = typeof job.settings === 'string' ? JSON.parse(job.settings || '{}') : (job.settings || {}); } catch (_) { js = {}; }
+                const enhanceOn = !!(js.noise_reduction && js.noise_reduction !== 'off');
+                const diarizeOn = js.diarization_engine ? js.diarization_engine !== 'off' : true;
+                const menuOpen = openDownloadJobId === job.id ? '' : ' hidden';
                 const checked = selectedForDelete.has(job.id) ? 'checked' : '';
                 const selectedClass = job.id === selectedJobId ? 'job-selected' : '';
                 
@@ -988,10 +1008,13 @@
                     <span class="job-date">${escapeHtml(formatJobDate(job.created_at))}</span>
                     <span class="job-size">${formatSizeMb(job.size)} Мб</span>
                     <span class="job-duration">${formatDuration(job.duration)}</span>
-                    <button class="icon-btn job-settings" data-job-id="${id}" title="Настройки">⚙</button>
+                    <div class="job-toggles">
+                        <label class="job-toggle" title="Улучшить: ${escapeHtml(js.noise_reduction || 'off')} (настройки)"><input type="checkbox" class="job-enhance-check" data-job-id="${id}" ${enhanceOn ? 'checked' : ''}>Улучшить</label>
+                        <label class="job-toggle" title="Диалоги: ${escapeHtml(js.diarization_engine || 'nemotron')} (настройки)"><input type="checkbox" class="job-diarize-check" data-job-id="${id}" ${diarizeOn ? 'checked' : ''}>Диалоги</label>
+                    </div>
                     <div class="job-download">
                         <button class="icon-btn job-download-toggle" data-job-id="${id}" title="Сохранение" ${hasResult ? '' : 'disabled'}>💾</button>
-                        <div class="job-download-menu hidden">
+                        <div class="job-download-menu${menuOpen}">
                             <a href="/api/jobs/${id}/export?format=txt" download>TXT</a>
                             <a href="/api/jobs/${id}/export?format=docx" download>DOCX</a>
                             <a href="/api/jobs/${id}/export?format=pdf" download>PDF</a>
@@ -1021,6 +1044,11 @@
                 } else previewName.textContent = '';
             }
             if (previewTitle) previewTitle.textContent = 'Результат расшифровки';
+            const settingsBtn = document.getElementById('preview-job-settings');
+            if (settingsBtn) {
+                const isLiveJob = !!(job && job.id && jobs.some(j => j.id === job.id));
+                settingsBtn.classList.toggle('hidden', !isLiveJob);
+            }
         }
 
         async function selectJob(jobId) {
@@ -1262,10 +1290,11 @@
         function updateDiarizationFieldState(prefix) {
             const engine = getVal(`${prefix}-diarization-engine`) || 'nemotron';
             const isNemotron = engine === 'nemotron';
+            const noParams = isNemotron || engine === 'off';
             const numEl = document.getElementById(`${prefix}-num-speakers`);
             const thrEl = document.getElementById(`${prefix}-diarization-threshold`);
-            if (numEl) numEl.disabled = isNemotron;
-            if (thrEl) thrEl.disabled = isNemotron;
+            if (numEl) numEl.disabled = noParams;
+            if (thrEl) thrEl.disabled = noParams;
             const hint = document.getElementById(`${prefix}-nemotron-hint`);
             if (hint) hint.style.display = isNemotron ? '' : 'none';
         }
@@ -1388,8 +1417,9 @@
         
         if (jobsList) {
             jobsList.addEventListener('click', async function(e) {
-                if (e.target.closest('a')) return;
+                if (e.target.closest('a')) { openDownloadJobId = null; return; }
                 if (e.target.closest('.job-delete-check')) return;   // checkbox handled by 'change'
+                if (e.target.closest('.job-toggle')) return;          // enhance/diarize checkbox handled by 'change'
                 
                 const btn = e.target.closest('button');
                 if (!btn) {
@@ -1411,23 +1441,64 @@
                 if (btn.classList.contains('job-stop')) { await sendControlFor(jobId, 'stop'); await loadJobs(); return; }
                 if (btn.classList.contains('job-settings')) { openJobSettings(jobId); return; }
                 if (btn.classList.contains('job-download-toggle')) {
-                    document.querySelectorAll('.job-download-menu').forEach(m => { if (m !== btn.nextElementSibling) m.classList.add('hidden'); });
-                    btn.nextElementSibling?.classList.toggle('hidden'); return;
+                    const menu = btn.nextElementSibling;
+                    const willOpen = menu ? menu.classList.contains('hidden') : false;
+                    document.querySelectorAll('.job-download-menu').forEach(m => { if (m !== menu) m.classList.add('hidden'); });
+                    menu?.classList.toggle('hidden');
+                    openDownloadJobId = willOpen ? jobId : null;   // survives polling re-render
+                    return;
                 }
                 if (btn.classList.contains('job-select')) { selectJob(jobId); return; }
             });
             
-            jobsList.addEventListener('change', function(e) {
+            jobsList.addEventListener('change', async function(e) {
                 const check = e.target.closest('.job-delete-check');
-                if (!check) return;
-                const jobId = check.dataset.jobId;
-                if (check.checked) selectedForDelete.add(jobId); else selectedForDelete.delete(jobId);
-                updateDeleteSelectedState();
+                if (check) {
+                    const jobId = check.dataset.jobId;
+                    if (check.checked) selectedForDelete.add(jobId); else selectedForDelete.delete(jobId);
+                    updateDeleteSelectedState();
+                    return;
+                }
+                const enh = e.target.closest('.job-enhance-check');
+                const dia = e.target.closest('.job-diarize-check');
+                if (enh || dia) {
+                    const el = enh || dia;
+                    const jobId = el.dataset.jobId;
+                    const on = el.checked;
+                    const payload = {};
+                    if (enh) {
+                        const configured = appSettingsCache.noise_reduction;
+                        payload.noise_reduction = on ? (configured && configured !== 'off' ? configured : 'spectral') : 'off';
+                    } else {
+                        const configured = appSettingsCache.diarization_engine;
+                        payload.diarization_engine = on ? (configured && configured !== 'off' ? configured : 'nemotron') : 'off';
+                    }
+                    try {
+                        const resp = await fetch(`/api/jobs/${jobId}/settings`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload),
+                        });
+                        if (!resp.ok) {
+                            let msg = 'Не удалось сохранить настройку';
+                            try { const d = await resp.json(); msg = d.error || msg; } catch (_) {}
+                            throw new Error(msg);
+                        }
+                        showStatus(on ? 'Настройка включена' : 'Настройка выключена', 'success');
+                    } catch (err) {
+                        el.checked = !on;
+                        showStatus(`Ошибка настройки: ${err.message}`, 'error');
+                    }
+                    await loadJobs();
+                }
             });
         }
         
         document.addEventListener('click', e => {
-            if (!e.target.closest('.job-download')) document.querySelectorAll('.job-download-menu').forEach(m => m.classList.add('hidden'));
+            if (!e.target.closest('.job-download')) {
+                document.querySelectorAll('.job-download-menu').forEach(m => m.classList.add('hidden'));
+                openDownloadJobId = null;
+            }
         });
 
         // Modal
@@ -1452,7 +1523,30 @@
         document.getElementById('app-setting-diarization-engine')?.addEventListener('change', () => updateDiarizationFieldState('app-setting'));
         document.querySelector('#app-settings-modal .modal-backdrop')?.addEventListener('click', closeAppSettings);
         document.querySelector('#job-settings-modal .modal-backdrop')?.addEventListener('click', closeJobSettings);
-        document.addEventListener('keydown', e => { if (e.key === 'Escape') closeJobSettings(); });
+        document.getElementById('preview-job-settings')?.addEventListener('click', () => { if (selectedJobId) openJobSettings(selectedJobId); });
+
+        function trapModalFocus(e) {
+            const open = [...document.querySelectorAll('.modal:not(.hidden)')].pop();
+            if (!open) return;
+            const focusables = [...open.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]')]
+                .filter(el => el.offsetParent !== null);
+            if (!focusables.length) return;
+            const first = focusables[0], last = focusables[focusables.length - 1];
+            if (!open.contains(document.activeElement)) {
+                e.preventDefault(); first.focus(); return;
+            }
+            if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+            else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+        }
+
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape') {
+                closeJobSettings();
+                document.getElementById('app-settings-modal')?.classList.add('hidden');
+                document.getElementById('old-transcriptions-modal')?.classList.add('hidden');
+            }
+            if (e.key === 'Tab') trapModalFocus(e);
+        });
 
         // ---------- Footer ----------
         async function loadSystem() {

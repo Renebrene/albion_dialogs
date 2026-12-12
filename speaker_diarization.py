@@ -485,6 +485,8 @@ def format_segments_with_speakers(
     Returns empty string if diarization can't run; caller should fall back to raw.
     """
     diarization_engine = (engine or os.environ.get("ALBION_DIARIZATION_ENGINE") or "sherpa").lower()
+    if diarization_engine in ("off", "none", "no", "disabled"):
+        return ""
     if not transcription_segments:
         return ""
     
