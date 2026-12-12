@@ -446,6 +446,18 @@
                 <input type="checkbox" id="job-setting-vad" checked>
                 <label for="job-setting-vad">VAD (фильтр шума/пауз)</label>
             </div>
+
+            <div class="form-group select-wrapper">
+                <label>Шумоподавление (перед распознаванием)</label>
+                <select id="job-setting-noise-reduction">
+                    <option value="off">Выкл</option>
+                    <option value="deepfilter">DeepFilterNet (нейросеть, нужен deepfilternet)</option>
+                    <option value="spectral">Спектральный NR (из audio_cleanup, без доп. моделей)</option>
+                </select>
+                <p style="font-size:12px;color:#666;margin:6px 0 0;">
+                    Применяется к копии аудио перед ASR и диаризацией. Для чистых записей оставьте «Выкл».
+                </p>
+            </div>
             
             <div class="form-group select-wrapper">
                 <label>Движок diarization</label>
@@ -560,6 +572,18 @@
             <div class="form-group checkbox-wrapper">
                 <input type="checkbox" id="app-setting-vad" checked>
                 <label for="app-setting-vad">VAD (фильтр шума/пауз)</label>
+            </div>
+
+            <div class="form-group select-wrapper">
+                <label>Шумоподавление (перед распознаванием)</label>
+                <select id="app-setting-noise-reduction">
+                    <option value="off">Выкл</option>
+                    <option value="deepfilter">DeepFilterNet (нейросеть, нужен deepfilternet)</option>
+                    <option value="spectral">Спектральный NR (из audio_cleanup, без доп. моделей)</option>
+                </select>
+                <p style="font-size:12px;color:#666;margin:6px 0 0;">
+                    Применяется к копии аудио перед ASR и диаризацией. Для чистых записей оставьте «Выкл».
+                </p>
             </div>
             
             <div class="form-group select-wrapper">
@@ -787,6 +811,7 @@
                 setVal('app-setting-device', s.device || 'cuda');
                 setVal('app-setting-compute-type', s.compute_type || 'int8');
                 setChecked('app-setting-vad', s.vad_filter !== false);
+                setVal('app-setting-noise-reduction', s.noise_reduction || 'off');
                 setVal('app-setting-diarization-engine', s.diarization_engine || 'nemotron');
                 updateDiarizationFieldState('app-setting');
                 const appNumSpeakers = s.num_speakers ?? -1;
@@ -870,6 +895,7 @@
                 device: getVal('app-setting-device') || 'cuda',
                 compute_type: getVal('app-setting-compute-type') || 'int8',
                 vad_filter: !!document.getElementById('app-setting-vad')?.checked,
+                noise_reduction: getVal('app-setting-noise-reduction') || 'off',
                 diarization_engine: getVal('app-setting-diarization-engine') || 'nemotron',
                 num_speakers: (() => { const raw=(getVal('app-setting-num-speakers')||'').trim(); return raw==='' ? -1 : Math.max(1, parseInt(raw,10)||-1); })(),
                 diarization_threshold: getVal('app-setting-diarization-threshold') === '' ? 0.5 : (parseFloat(getVal('app-setting-diarization-threshold')) || 0.5),
@@ -1268,6 +1294,7 @@
                 setVal('job-setting-diarization-threshold', jobSettings.diarization_threshold ?? job.diarization_threshold ?? 0.5);
                 setVal('job-setting-diarization-engine',
                     jobSettings.diarization_engine || job.diarization_engine || 'nemotron');
+                setVal('job-setting-noise-reduction', jobSettings.noise_reduction || 'off');
                 updateDiarizationFieldState('job-setting');
                 
                 // Select model if option exists
@@ -1304,6 +1331,7 @@
                 whisper_model: getVal('job-setting-whisper-model') || 'large-v3-turbo',
                 ollama_model: getVal('job-setting-ollama-model') || '',
                 use_ollama: type === 'ollama',
+                noise_reduction: getVal('job-setting-noise-reduction') || 'off',
                 diarization_engine: getVal('job-setting-diarization-engine') || 'nemotron',
                 num_speakers: numSpeakers,            // -1 = auto-detect; positive int = fixed speaker count
                 diarization_threshold: diarizationThreshold,

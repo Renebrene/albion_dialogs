@@ -196,3 +196,13 @@ If the Nemotron runtime is missing, the app logs a warning and falls back to **s
 
 **Which repo?** NVIDIA **NeMo-Speech.cpp** lightweight runtime (`nemo-speech diarize`, `nemo-speech transcribe --diarize`) or **NVIDIA NeMo Speech** (`nemo-toolkit[asr]`, `SortformerEncLabelModel`); **not** wrong legacy `nemo-toolkit[asr]` runtime lacking `rope`. 
 **Tested** `nemo-speech-venv`, Python 3.12, NeMo Speech + `.nemo`, `SortformerEncLabelModel` on full `часть1` (17 min: 4 speakers, 45 s) and `часть2` (48 min: 4 speakers, 136 s). `num_speakers` is ignored for `nemotron` — it detects speakers automatically (up to 8).
+
+### Шумоподавление (опционально, перед ASR/диаризацией)
+
+В настройках по умолчанию и в настройках задания есть выбор `noise_reduction`:
+
+- `off` — без очистки (по умолчанию).
+- `spectral` — NumPy-only спектральный NR, портированный из `workspace/audio_cleanup/scripts/denoise.py` (Wiener + подавление шороха/контактных ударов). Работает сразу, без доп. моделей.
+- `deepfilter` — DeepFilterNet (`pip install deepfilternet`). Нужна установка; модель скачивается при первом запуске.
+
+Очистка применяется к временной 16 kHz mono WAV-копии; оригинал не меняется. Для чистых записей оставляйте `off`.

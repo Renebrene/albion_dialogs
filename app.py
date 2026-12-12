@@ -402,7 +402,18 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "diarization_engine": "nemotron",   # "nemotron" | "sherpa" | "pyannote"
     "num_speakers": -1,            # -1 auto; positive int = fixed speaker count
     "diarization_threshold": 0.5,  # clustering sensitivity (sherpa)
+    "noise_reduction": "off",  # "off" | "deepfilter" | "spectral"
 }
+
+
+def _normalize_noise_reduction(value: Any) -> str:
+    """Map UI aliases to a canonical noise-reduction backend id."""
+    v = (str(value or "")).lower().strip()
+    if v in ("deepfilter", "deepfilternet", "df", "deep-filter", "deep_filter"):
+        return "deepfilter"
+    if v in ("spectral", "audio_cleanup", "spectral_nr", "nr", "denoise"):
+        return "spectral"
+    return "off"
 
 
 def _normalize_diarization_engine(value: Any) -> str:
@@ -564,6 +575,8 @@ def save_app_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
             current["diarization_threshold"] = float(overrides["diarization_threshold"] if overrides["diarization_threshold"] not in (None, "") else 0.5)
         except (TypeError, ValueError):
             current["diarization_threshold"] = 0.5
+    if "noise_reduction" in overrides:
+        current["noise_reduction"] = _normalize_noise_reduction(overrides["noise_reduction"])
     if "comments" in overrides:
         current["comments"] = overrides["comments"] or ""
     if "name" in overrides:
@@ -1307,6 +1320,9 @@ def uploads():
     diarization_engine = _normalize_diarization_engine(
         request.form.get("diarization_engine", app_defaults.get("diarization_engine", "nemotron"))
     )
+    noise_reduction = _normalize_noise_reduction(
+        request.form.get("noise_reduction", app_defaults.get("noise_reduction", "off"))
+    )
     
     created_jobs = []
     errors = []
@@ -1375,6 +1391,7 @@ def uploads():
                     "num_speakers": num_speakers,
                     "diarization_threshold": diarization_threshold,
                     "diarization_engine": diarization_engine,
+                    "noise_reduction": noise_reduction,
                 },
             )
             created_jobs.append(get_job_record(job_id))
@@ -1800,6 +1817,9 @@ def transcribe_stream():
     diarization_engine = _normalize_diarization_engine(
         request.form.get("diarization_engine", get_app_defaults().get("diarization_engine", "nemotron"))
     )
+    noise_reduction = _normalize_noise_reduction(
+        request.form.get("noise_reduction", get_app_defaults().get("noise_reduction", "off"))
+    )
     
     if language in (None, "", "auto"):
         language = None
@@ -1860,6 +1880,7 @@ def transcribe_stream():
             "num_speakers": num_speakers,
             "diarization_threshold": diarization_threshold,
             "diarization_engine": diarization_engine,
+            "noise_reduction": noise_reduction,
         },
     )
     
@@ -1872,10 +1893,23 @@ def transcribe_stream():
     def generate():
         full_parts = []
         transcription_segments = []
+        cleaned_path = None
+        audio_for_processing = str(file_path)
         try:
+            if noise_reduction and noise_reduction != "off":
+                try:
+                    from denoise_audio import denoise_audio
+                    audio_for_processing, cleaned_path = denoise_audio(
+                        str(file_path), backend=noise_reduction, work_dir=str(UPLOADS_DIR / "_denoised"))
+                    yield sse({"type": "status", "message": f"Шумоподавление: {noise_reduction}"})
+                except Exception as denoise_err:
+                    app.logger.warning(f"Noise reduction skipped: {denoise_err}")
+                    yield sse({"type": "status", "message": f"Шумоподавление пропущено: {denoise_err}"})
+                    audio_for_processing = str(file_path)
+                    cleaned_path = None
             for seg in stream_job_segments_process(
                 job_id=job_id,
-                audio_path=str(file_path),
+                audio_path=audio_for_processing,
                 model_size=model_size,
                 language=language,
                 device=device,
@@ -1899,7 +1933,7 @@ def transcribe_stream():
             try:
                 from speaker_diarization import format_segments_with_speakers
                 speaker_text = format_segments_with_speakers(
-                    str(file_path),
+                    audio_for_processing,
                     transcription_segments,
                     num_clusters=num_speakers,
                     threshold=diarization_threshold,
@@ -1934,6 +1968,11 @@ def transcribe_stream():
         finally:
             with JOBS_LOCK:
                 JOBS.pop(job_id, None)
+            try:
+                if cleaned_path and os.path.exists(cleaned_path):
+                    os.unlink(cleaned_path)
+            except Exception:
+                pass
             # NOTE: original uploaded file kept in UPLOADS_DIR (not deleted)
     
     return Response(
@@ -2013,6 +2052,12 @@ def rerun_job_stream(job_id: str):
         diarization_threshold = float(diarization_threshold if diarization_threshold not in (None, "") else 0.5)
     except (TypeError, ValueError):
         diarization_threshold = 0.5
+    noise_reduction = _normalize_noise_reduction(
+        overrides.get("noise_reduction")
+        or current_settings.get("noise_reduction")
+        or get_app_defaults().get("noise_reduction")
+        or "off"
+    )
     
     with JOBS_LOCK:
         if job_id in JOBS:
@@ -2030,6 +2075,7 @@ def rerun_job_stream(job_id: str):
         "num_speakers": num_speakers,
         "diarization_threshold": diarization_threshold,
         "diarization_engine": diarization_engine,
+        "noise_reduction": noise_reduction,
     })
     
     update_job(
@@ -2049,10 +2095,27 @@ def rerun_job_stream(job_id: str):
     def generate():
         full_parts = []
         transcription_segments = []
+        cleaned_path = None
+        audio_for_processing = stored_path
         try:
+            if noise_reduction and noise_reduction != "off":
+                try:
+                    from denoise_audio import denoise_audio
+                    audio_for_processing, cleaned_path = denoise_audio(
+                        stored_path,
+                        backend=noise_reduction,
+                        work_dir=str(UPLOADS_DIR / "_denoised"),
+                    )
+                    yield sse({"type": "status", "message": f"Шумоподавление: {noise_reduction}"})
+                except Exception as denoise_err:
+                    app.logger.warning(f"Noise reduction skipped: {denoise_err}")
+                    yield sse({"type": "status", "message": f"Шумоподавление пропущено: {denoise_err}"})
+                    audio_for_processing = stored_path
+                    cleaned_path = None
+
             for seg in stream_job_segments_process(
                 job_id=job_id,
-                audio_path=stored_path,
+                audio_path=audio_for_processing,
                 model_size=model_size,
                 language=language,
                 device=device,
@@ -2076,7 +2139,7 @@ def rerun_job_stream(job_id: str):
             try:
                 from speaker_diarization import format_segments_with_speakers
                 speaker_text = format_segments_with_speakers(
-                    stored_path,
+                    audio_for_processing,
                     transcription_segments,
                     num_clusters=num_speakers,
                     threshold=diarization_threshold,
@@ -2104,6 +2167,11 @@ def rerun_job_stream(job_id: str):
         finally:
             with JOBS_LOCK:
                 JOBS.pop(job_id, None)
+            try:
+                if cleaned_path and os.path.exists(cleaned_path):
+                    os.unlink(cleaned_path)
+            except Exception:
+                pass
     
     return Response(
         generate(), mimetype="text/event-stream",
@@ -2309,6 +2377,9 @@ def update_job_settings(job_id: str):
         current_settings["diarization_engine"] = _normalize_diarization_engine(
             payload.get("diarization_engine")
         )
+        settings_changed = True
+    if "noise_reduction" in payload:
+        current_settings["noise_reduction"] = _normalize_noise_reduction(payload.get("noise_reduction"))
         settings_changed = True
     for key in ("num_speakers", "diarization_threshold"):
         if key not in payload:
@@ -2574,6 +2645,11 @@ def get_models():
         nemotron = nemotron_status()
     except Exception:
         nemotron = {"available": False}
+    try:
+        from denoise_audio import noise_reduction_status
+        nr_status = noise_reduction_status()
+    except Exception:
+        nr_status = {"off": {"available": True}, "spectral": {"available": True}, "deepfilter": {"available": False}}
     return jsonify({
         "whisper_models": WHISPER_MODELS,
         "ollama_models": get_ollama_models(),
@@ -2585,6 +2661,8 @@ def get_models():
             "sherpa": {"available": True},
             "pyannote": {"available": True},
         },
+        "noise_reduction_backends": nr_status,
+        "default_noise_reduction": "off",
     })
 
 
