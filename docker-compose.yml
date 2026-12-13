@@ -1,26 +1,42 @@
+name: albion-dialogs
+
 services:
   albion-dialogs:
-    build: .
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-nvidia/cuda:12.4.1-cudnn-runtime-ubuntu24.04}
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu124}
+        INSTALL_OPTIONAL_DIARIZATION: ${INSTALL_OPTIONAL_DIARIZATION:-false}
     image: albion-dialogs:latest
     container_name: albion-dialogs
     restart: unless-stopped
+    init: true
+    # Остановка с запасом времени: пул моделей завершается корректно.
+    stop_grace_period: 30s
     ports:
-      - "5005:5005"
+      # Снаружи можно поменять порт в .env (ALBION_PORT), внутри всегда 5005.
+      - "${ALBION_PORT:-5005}:5005"
+    env_file:
+      - .env
     environment:
+      # Внутренний порт фиксирован: не зависит от внешнего маппинга.
       ALBION_HOST: "0.0.0.0"
       ALBION_PORT: "5005"
       ALBION_TEMP_DIR: "/app/data/tmp"
       HF_HOME: "/app/models/huggingface"
-      # Optional: connect to a host-side Ollama (not used for ASR by default)
-      # OLLAMA_HOST: "http://host.docker.internal:11434"
-      # Optional: token for Albion Disk (or set it in the web UI → Настройки)
-      # ALBION_DISK_TOKEN: "alb_..."
+      XDG_CACHE_HOME: "/app/models/cache"
+      TZ: "${TZ:-Europe/Moscow}"
+    extra_hosts:
+      # Позволяет достучаться до Ollama/Альбион Диска на хосте:
+      # OLLAMA_HOST=http://host.docker.internal:11434
+      - "host.docker.internal:host-gateway"
     volumes:
-      # Database, settings, uploaded/processed audio, inbox
+      # База, настройки, секреты, аудио, inbox
       - ./data:/app/data
-      # Whisper / diarization model cache (large, keep outside the image)
+      # Кэш моделей Whisper / диаризации / Hugging Face (большой, вне образа)
       - ./models:/app/models
-    # GPU access. Remove this block to run CPU-only.
+    # Доступ к GPU. Для запуска без видеокарты используйте docker-compose.cpu.yml.
     deploy:
       resources:
         reservations:
@@ -28,9 +44,16 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    # Некоторым библиотекам multiprocessing нужен общий /dev/shm больше стандартных 64 МБ.
+    shm_size: "2gb"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5005/api/health"]
       interval: 30s
       timeout: 5s
-      start_period: 40s
+      start_period: 90s
       retries: 3

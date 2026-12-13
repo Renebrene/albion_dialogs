@@ -1,0 +1,51 @@
+name: albion-dialogs
+
+# Вариант без видеокарты: лёгкий базовый образ python:3.12-slim и CPU-сборка torch.
+# Запуск: docker compose -f docker-compose.cpu.yml up -d --build
+#
+# После первого запуска на CPU-системе откройте /settings и выберите
+# «Устройство» = CPU, если в настройках осталось значение cuda.
+
+services:
+  albion-dialogs:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+        INSTALL_OPTIONAL_DIARIZATION: ${INSTALL_OPTIONAL_DIARIZATION:-false}
+    image: albion-dialogs:cpu
+    container_name: albion-dialogs
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    ports:
+      - "${ALBION_PORT:-5005}:5005"
+    env_file:
+      - .env
+    environment:
+      ALBION_HOST: "0.0.0.0"
+      ALBION_PORT: "5005"
+      ALBION_TEMP_DIR: "/app/data/tmp"
+      HF_HOME: "/app/models/huggingface"
+      XDG_CACHE_HOME: "/app/models/cache"
+      # Значение по умолчанию для новых установок (сохранённые настройки важнее).
+      ALBION_DEVICE: "cpu"
+      TZ: "${TZ:-Europe/Moscow}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+    shm_size: "2gb"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5005/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 3

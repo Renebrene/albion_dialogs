@@ -15,17 +15,21 @@ Web interface: **http://localhost:5005** (also accessible on local network IP, p
 
 Dependencies (typical): `flask`, `faster-whisper`, `torch`, `python-docx`, `reportlab`, `ollama`, `ffmpeg`. Speech-to-text engine `faster-whisper`, audio decoding `ffmpeg`, optional Ollama server.
 
-### Docker (GPU-ready)
+### Docker (GPU или CPU)
 
 ```bash
-docker compose up -d --build
+cp .env.example .env
+docker compose up -d --build                            # GPU
+docker compose -f docker-compose.cpu.yml up -d --build  # CPU
+# или одной командой (сам выберет GPU/CPU): scripts/docker_deploy.sh
 ```
 
-- Image: CUDA 12.4 runtime + cuDNN 9, Ubuntu 24.04, Python 3.12, ffmpeg.
-- `./data` is mounted for the database, settings and audio; `./models` for Whisper/diarization caches.
-- GPU is requested via the compose `deploy.resources` block; delete it for CPU-only.
-- App listens on `0.0.0.0:5005` (override with `ALBION_HOST` / `ALBION_PORT`).
-- Optional Nemotron and DeepFilterNet environments are not baked into the image; install them inside the container only if needed.
+- `Dockerfile` собирает образ на CUDA 12.4 + cuDNN 9 (GPU) или `python:3.12-slim` (CPU), Python 3.12, ffmpeg.
+- `./data` монтируется для базы, настроек и аудио; `./models` — кэш Whisper/диаризации/Hugging Face.
+- Порт снаружи задаётся `ALBION_PORT` в `.env` (внутри всегда 5005).
+- Токены и часовой пояс — тоже в `.env`; секреты в образ не попадают (`.dockerignore`).
+- Опциональные Nemotron и DeepFilterNet в образ не входят.
+- Полная инструкция, резервное копирование и частые проблемы: **[DEPLOY.md](DEPLOY.md)**.
 
 
 ## Features

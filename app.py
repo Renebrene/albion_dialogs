@@ -942,7 +942,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "model": "large-v3-turbo",  # Whisper model (turbo = best long-form Russian result)
     "ollama_model": "",
     "language": "ru",
-    "device": "cuda",
+    "device": os.environ.get("ALBION_DEVICE", "cuda"),
     "compute_type": "int8",
     "vad_filter": True,
     "comments": "",            # optional default comment for model
