@@ -84,7 +84,7 @@
         .upload-panel.dragover { border-color: var(--success); background: #e8f8f5; }
         .upload-panel input { display: none; }
         .upload-title { font-size: 13px; font-weight: 600; }
-        .upload-sub { font-size: 12px; color: #888; margin-top: 3px; }
+        .upload-sub { font-size: 12px; color: #5f6b7a; margin-top: 3px; }
         .upload-file-list { font-size: 11px; color: var(--accent); margin-top: 4px; word-break: break-word; }
 
         /* ================= Main ================= */
@@ -152,10 +152,10 @@
         .job-item.job-selected { background: #f0f5ff; }
         .job-item.disabled { opacity: 0.6; }
 
-        .job-num { color: #888; text-align: right; font-variant-numeric: tabular-nums; }
+        .job-num { color: #5f6b7a; text-align: right; font-variant-numeric: tabular-nums; }
         .job-name { font-weight: 600; word-break: break-word; color: var(--primary); }
-        .job-date { color: #777; white-space: nowrap; font-size: 11px; }
-        .job-size, .job-duration { color: #777; white-space: nowrap; font-variant-numeric: tabular-nums; }
+        .job-date { color: #5f6b7a; white-space: nowrap; font-size: 11px; }
+        .job-size, .job-duration { color: #5f6b7a; white-space: nowrap; font-variant-numeric: tabular-nums; }
         .job-duration { text-align: right; }
 
         .job-controls { display: flex; gap: 4px; }
@@ -347,8 +347,34 @@
         body.layout-split .job-toggles { grid-area: tog; }
         body.layout-split .job-item > a.icon-btn { grid-area: dl; }
         body.layout-split .job-checkbox-cell { grid-area: chk; }
+        @media (max-width: 900px) {
+            body.layout-split .app-main {
+                grid-template-columns: minmax(0, 1fr);
+                grid-template-rows: minmax(0, 52vh) minmax(0, 1fr);
+                grid-template-areas: "left" "preview";
+            }
+        }
+        @media (max-width: 700px) {
+            .job-item {
+                display: grid;
+                grid-template-columns: 22px 10px minmax(0, 1fr) minmax(0, 1fr) 30px 28px;
+                grid-template-areas:
+                    "num dot name name name name"
+                    "ctl ctl tog tog dl chk";
+                align-items: center; column-gap: 6px; row-gap: 6px;
+            }
+            .job-date, .job-size, .job-duration { display: none !important; }
+            .job-toggles { grid-area: tog; flex-wrap: wrap; gap: 4px; }
+            .job-toggle { font-size: 10px; }
+            .job-controls { grid-area: ctl; }
+            .job-num { grid-area: num; }
+            .job-dot { grid-area: dot; }
+            .job-name { grid-area: name; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+            .job-item > a.icon-btn { grid-area: dl; }
+            .job-checkbox-cell { grid-area: chk; }
+        }
         .info-row { margin: 4px 0; font-size: 13px; }
-        .info-row .label { color: #888; }
+        .info-row .label { color: #5f6b7a; }
     </style>
 </head>
 <body>
@@ -642,7 +668,7 @@
         async function renderOldTranscriptions() {
             const list = document.getElementById('old-transcriptions-list');
             if (!list) return;
-            list.innerHTML = '<p style="color:#888;font-size:12px;">Загрузка...</p>';
+            list.innerHTML = '<p style="color:#5f6b7a;font-size:12px;">Загрузка...</p>';
             
             try {
                 const resp = await fetch('/api/transcriptions?limit=1000');
@@ -650,7 +676,7 @@
                 const items = data.transcriptions || [];
                 
                 if (!items.length) {
-                    list.innerHTML = '<p style="color:#888;font-size:12px;margin:0;">Нет сохранённых расшифровок</p>';
+                    list.innerHTML = '<p style="color:#5f6b7a;font-size:12px;margin:0;">Нет сохранённых расшифровок</p>';
                     return;
                 }
                 
@@ -916,7 +942,7 @@
             if (!jobsList) return;
             
             if (!jobs.length) {
-                jobsList.innerHTML = '<p style="color:#888;font-size:12px;padding:12px;margin:0;">Нет заданий. Загрузите аудио/видео файл.</p>';
+                jobsList.innerHTML = '<p style="color:#5f6b7a;font-size:12px;padding:12px;margin:0;">Нет заданий. Загрузите аудио/видео файл.</p>';
                 updateDeleteSelectedState();
                 return;
             }
@@ -1476,7 +1502,7 @@
                 const [sr, hr] = await Promise.all([fetch('/api/settings'), fetch('/api/health')]);
                 const sd = await sr.json(); const s = sd.settings || {};
                 const h = await hr.json().catch(() => ({}));
-                const row = (k, v) => `<div><span style="color:#888">${k}:</span> ${escapeHtml(String(v ?? '—'))}</div>`;
+                const row = (k, v) => `<div><span style="color:#5f6b7a">${k}:</span> ${escapeHtml(String(v ?? '—'))}</div>`;
                 el.innerHTML =
                     row('Модель', s.model) +
                     row('Язык', s.language) +
