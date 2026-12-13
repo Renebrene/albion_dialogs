@@ -152,6 +152,19 @@
         .job-item.job-selected { background: #f0f5ff; }
         .job-item.disabled { opacity: 0.6; }
 
+        /* Карточки заданий: чёткая рамка и серый фон (только основной список) */
+        #jobs-list .job-item {
+            margin: 4px 6px;
+            border: 1px solid #bcc6d1;
+            border-radius: 6px;
+            background: #eef1f4;
+        }
+        #jobs-list .job-item:hover { background: #e6eaef; }
+        #jobs-list .job-item.job-selected {
+            background: #e3ebf8;
+            border-color: #8fb0e6;
+        }
+
         .job-num { color: #5f6b7a; text-align: right; font-variant-numeric: tabular-nums; }
         .job-name { font-weight: 600; word-break: break-word; color: var(--primary); }
         .job-date { color: #5f6b7a; white-space: nowrap; font-size: 11px; }
@@ -275,6 +288,7 @@
             overflow: hidden;
         }
         .app-footer .label { color: #95a5a6; }
+        .app-footer .footer-brand { font-weight: 600; letter-spacing: 0.2px; color: #fff; }
         .app-footer .footer-item { display: inline-flex; gap: 5px; align-items: center; }
         .app-footer .footer-spacer { flex: 1; }
         .app-footer .footer-actions { display: inline-flex; gap: 8px; align-items: center; }
@@ -426,11 +440,12 @@
 
         <!-- ============ IV. Sticky footer ============ -->
         <footer class="app-footer sticky-footer" id="app-footer">
-            <button class="btn-small btn-secondary" id="info-open" type="button" title="АЛЬБИОН: Расшифровка диалогов — информация о системе и настройках по умолчанию">О программе</button>
+            <span class="footer-brand">Альбион. Стенограмма.</span>
             <span class="footer-spacer"></span>
             <div class="footer-actions">
                 <button class="btn-small btn-secondary" id="old-transcriptions" type="button">Старые расшифровки</button>
                 <button class="btn-small btn-secondary" id="app-settings" type="button">Настройки</button>
+                <button class="btn-small btn-secondary" id="info-open" type="button" title="Альбион. Стенограмма — информация о системе и настройках по умолчанию">О программе</button>
             </div>
         </footer>
     </div>
@@ -563,8 +578,8 @@
     <div id="info-modal" class="modal hidden">
         <div class="modal-backdrop"></div>
         <div class="modal-content" style="max-width:560px;">
-            <h3 style="margin-top:0;">АЛЬБИОН: Расшифровка диалогов</h3>
-            <p style="color:#666;margin-top:0;">Распознавание речи с помощью нейросетей</p>
+            <h3 style="margin-top:0;">Альбион. Стенограмма</h3>
+            <p style="color:#666;margin-top:0;">Расшифровка диалогов и улучшение диктофонных записей</p>
             <div class="info-row"><span class="label">Модель:</span> <span id="footer-model">large-v3-turbo</span></div>
             <div class="info-row"><span class="label">Загрузка системы:</span> <span id="footer-load">CPU 0% · RAM 0% · GPU —</span></div>
             <div class="info-row"><span class="label">Статус работы:</span> <span id="footer-status">готов к работе</span></div>
