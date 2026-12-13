@@ -341,6 +341,7 @@
                 <div class="module-toolbar">
                     <h2>Список заданий</h2>
                     <div class="toolbar-actions">
+                        <button class="btn btn-danger btn-small" id="preload-models-btn" type="button">Загрузить модели в память</button>
                         <button class="btn btn-secondary btn-small" id="refresh-jobs">Обновить</button>
                         <button class="btn btn-danger btn-small" id="delete-selected" disabled>Удалить выбранные</button>
                     </div>
@@ -675,6 +676,7 @@
         let openDownloadJobId = null;   // survives 3s polling re-renders (QA P2-1)
         let appSettingsCache = {};      // last fetched app-wide defaults
         let lastJobsSignature = '';     // skip re-render when nothing changed (polling optimization)
+        let modelsLoaded = false;       // persistent model pool state (preload button)
         let availableModels = { whisper_models: [], ollama_models: [] };
         let currentJobId = null;
         let isPaused = false;
@@ -950,6 +952,37 @@
                     if (sd && sd.settings) appSettingsCache = sd.settings;
                 } catch (_) {}
             } catch (err) { console.error('loadModels error:', err); }
+        }
+
+        async function refreshPreloadState() {
+            const btn = document.getElementById('preload-models-btn');
+            try {
+                const r = await fetch('/api/models/preload');
+                const d = await r.json();
+                modelsLoaded = !!d.loaded;
+                if (btn) {
+                    btn.disabled = !!d.loading;
+                    btn.textContent = d.loading ? 'Загрузка моделей…' : (modelsLoaded ? 'Выгрузить модели' : 'Загрузить модели в память');
+                }
+            } catch (_) {}
+            return modelsLoaded;
+        }
+
+        async function togglePreloadModels() {
+            const btn = document.getElementById('preload-models-btn');
+            if (btn) { btn.disabled = true; btn.textContent = modelsLoaded ? 'Выгрузка…' : 'Загрузка моделей…'; }
+            try {
+                const url = modelsLoaded ? '/api/models/unload' : '/api/models/preload';
+                const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                if (!resp.ok) {
+                    let m = 'Ошибка загрузки/выгрузки моделей';
+                    try { const d = await resp.json(); m = d.error || m; } catch (_) {}
+                    showStatus(m, 'error');
+                } else {
+                    showStatus(modelsLoaded ? 'Модели выгружены' : 'Модели загружены в память', 'success');
+                }
+            } catch (err) { showStatus(`Ошибка: ${err.message}`, 'error'); }
+            await refreshPreloadState();
         }
 
         function updateNemotronAvailability() {
@@ -1419,6 +1452,7 @@
         }
 
         if (refreshJobsBtn) refreshJobsBtn.addEventListener('click', loadJobs);
+        document.getElementById('preload-models-btn')?.addEventListener('click', togglePreloadModels);
         if (deleteSelectedBtn) deleteSelectedBtn.addEventListener('click', deleteSelectedJobs);
         
         if (jobsList) {
@@ -1621,11 +1655,17 @@
             await loadModels();
             await loadJobs();
             await loadSystem();
+            await refreshPreloadState();
+            if (modelsLoaded) fetch('/api/models/heartbeat', { method: 'POST' }).catch(() => {});
         }
 
         init();
         setInterval(loadJobs, 3000);     // keep statuses + preview fresh
         setInterval(loadSystem, 3000);   // system footer
+        setInterval(() => { if (modelsLoaded) fetch('/api/models/heartbeat', { method: 'POST' }).catch(() => {}); }, 60000);
+        window.addEventListener('pagehide', () => {
+            if (modelsLoaded) navigator.sendBeacon('/api/models/unload-schedule');
+        });
     </script>
 </body>
 </html>

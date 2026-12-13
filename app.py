@@ -155,6 +155,140 @@ def _sweep_temp_dir(max_age_sec: int = 3600) -> None:
     except Exception:
         pass
 
+
+# ---------- Persistent model pool (preload / Start auto-load) ----------
+_MODEL_POOL: Dict[str, Any] = {
+    "process": None, "ctx": None, "cmd_q": None, "result_q": None,
+    "loaded_key": None, "loading": False, "active_job_id": None,
+    "lock": threading.Lock(), "job_queues": {}, "load_event": None,
+    "load_error": None, "dispatcher": None,
+}
+_PRELOAD_TIMER: Dict[str, Any] = {"timer": None, "expires_at": None}
+UNLOAD_DELAY_SEC = 300
+
+
+def _pool_is_running() -> bool:
+    p = _MODEL_POOL.get("process")
+    return bool(p is not None and p.is_alive())
+
+
+def _pool_dispatcher():
+    result_q = _MODEL_POOL.get("result_q")
+    while result_q is not None:
+        try:
+            msg = result_q.get(timeout=1)
+        except Exception:
+            if not _pool_is_running():
+                return
+            continue
+        if not msg:
+            continue
+        if msg[0] == "loaded":
+            _MODEL_POOL["loaded_key"] = msg[1] if len(msg) < 3 or msg[2] is None else None
+            _MODEL_POOL["load_error"] = msg[2] if len(msg) > 2 else None
+            ev = _MODEL_POOL.get("load_event")
+            if ev is not None:
+                ev.set()
+            continue
+        if len(msg) >= 2:
+            with _MODEL_POOL["lock"]:
+                q = _MODEL_POOL["job_queues"].get(msg[1])
+            if q is not None:
+                try:
+                    q.put(msg)
+                except Exception:
+                    pass
+
+
+def _ensure_model_pool() -> bool:
+    with _MODEL_POOL["lock"]:
+        if _pool_is_running():
+            return True
+        try:
+            import multiprocessing as _mp
+            try:
+                ctx = _mp.get_context("forkserver")
+            except ValueError:
+                ctx = _mp.get_context("spawn")
+            from transcribe_worker import persistent_worker_main
+            cmd_q = ctx.Queue()
+            result_q = ctx.Queue()
+            proc = ctx.Process(target=persistent_worker_main, args=(cmd_q, result_q), daemon=True)
+            proc.start()
+            _MODEL_POOL.update({
+                "process": proc, "ctx": ctx, "cmd_q": cmd_q, "result_q": result_q,
+                "loaded_key": None, "active_job_id": None,
+            })
+            t = threading.Thread(target=_pool_dispatcher, daemon=True)
+            _MODEL_POOL["dispatcher"] = t
+            t.start()
+            return True
+        except Exception as e:
+            app.logger.warning(f"Model pool start failed: {e}")
+            return False
+
+
+def _cancel_unload_timer():
+    t = _PRELOAD_TIMER.get("timer")
+    if t is not None:
+        try:
+            t.cancel()
+        except Exception:
+            pass
+    _PRELOAD_TIMER["timer"] = None
+    _PRELOAD_TIMER["expires_at"] = None
+
+
+def _unload_models_now():
+    _cancel_unload_timer()
+    proc = _MODEL_POOL.get("process")
+    cmd_q = _MODEL_POOL.get("cmd_q")
+    if proc is not None and proc.is_alive():
+        try:
+            if cmd_q is not None:
+                cmd_q.put(("shutdown",))
+        except Exception:
+            pass
+        try:
+            proc.join(timeout=5)
+        except Exception:
+            pass
+        if proc.is_alive():
+            try:
+                _terminate_process(proc)
+            except Exception:
+                pass
+    with _MODEL_POOL["lock"]:
+        _MODEL_POOL["process"] = None
+        _MODEL_POOL["cmd_q"] = None
+        _MODEL_POOL["result_q"] = None
+        _MODEL_POOL["loaded_key"] = None
+        _MODEL_POOL["loading"] = False
+        _MODEL_POOL["active_job_id"] = None
+        _MODEL_POOL["job_queues"] = {}
+
+
+def _schedule_unload(delay_sec: int = UNLOAD_DELAY_SEC):
+    _cancel_unload_timer()
+    timer = threading.Timer(delay_sec, _unload_models_now)
+    timer.daemon = True
+    timer.start()
+    _PRELOAD_TIMER["timer"] = timer
+    _PRELOAD_TIMER["expires_at"] = time.time() + delay_sec
+
+
+def _preload_status() -> Dict[str, Any]:
+    loaded = bool(_pool_is_running() and _MODEL_POOL.get("loaded_key"))
+    return {
+        "loaded": loaded,
+        "loading": bool(_MODEL_POOL.get("loading")),
+        "running": _pool_is_running(),
+        "model_key": list(_MODEL_POOL["loaded_key"]) if _MODEL_POOL.get("loaded_key") else None,
+        "active_job_id": _MODEL_POOL.get("active_job_id"),
+        "scheduled_unload_at": _PRELOAD_TIMER.get("expires_at"),
+        "error": _MODEL_POOL.get("load_error"),
+    }
+
 # Initialize Flask app
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
@@ -1107,6 +1241,65 @@ def stream_job_segments_process(
     """
     import multiprocessing
     import queue as queue_mod
+
+    # Persistent model pool path: Start auto-loads the model into the pool
+    # worker (cached across jobs). Falls back to per-job process below.
+    if _ensure_model_pool():
+        job_queue = queue_mod.Queue()
+        with _MODEL_POOL["lock"]:
+            _MODEL_POOL["job_queues"][job_id] = job_queue
+            _MODEL_POOL["active_job_id"] = job_id
+        with JOBS_LOCK:
+            _job = JOBS.get(job_id)
+            if _job is not None:
+                _job["process"] = None
+                _job["cancel_event"] = threading.Event()
+                _job["pause_event"] = threading.Event()
+                if _job.get("stop"):
+                    _job["cancel_event"].set()
+        _MODEL_POOL["cmd_q"].put(("job", {
+            "job_id": job_id,
+            "audio_path": audio_path,
+            "model": model_size,
+            "language": language,
+            "device": device,
+            "compute_type": compute_type,
+            "vad_filter": vad_filter,
+            "vad_parameters": vad_parameters,
+            "comments": comments,
+        }))
+        _sent_controls = set()
+        try:
+            while True:
+                try:
+                    msg = job_queue.get(timeout=0.2)
+                except queue_mod.Empty:
+                    with JOBS_LOCK:
+                        _st = dict(JOBS.get(job_id, {}))
+                    if _st.get("stop") and "stop" not in _sent_controls:
+                        _MODEL_POOL["cmd_q"].put(("stop", job_id))
+                        _sent_controls.add("stop")
+                    elif _st.get("state") == "paused" and "pause" not in _sent_controls:
+                        _MODEL_POOL["cmd_q"].put(("pause", job_id))
+                        _sent_controls.add("pause")
+                    elif _st.get("state") == "running" and "pause" in _sent_controls and "resume" not in _sent_controls:
+                        _MODEL_POOL["cmd_q"].put(("resume", job_id))
+                        _sent_controls.add("resume")
+                    if not _pool_is_running():
+                        raise RuntimeError("Модельный воркер завершился unexpectedly")
+                    continue
+                if msg[0] == "segment":
+                    yield msg[2]
+                elif msg[0] == "worker_done":
+                    break
+                elif msg[0] == "error":
+                    raise RuntimeError(msg[2] if len(msg) > 2 else "Transcription worker error")
+        finally:
+            with _MODEL_POOL["lock"]:
+                _MODEL_POOL["job_queues"].pop(job_id, None)
+                if _MODEL_POOL.get("active_job_id") == job_id:
+                    _MODEL_POOL["active_job_id"] = None
+        return
     
     try:
         ctx = multiprocessing.get_context("forkserver")
@@ -3169,6 +3362,73 @@ def clear_hf_token_route():
 def hf_token_status():
     """Return whether token is set + source label only."""
     return jsonify({"hf_token_set": bool(get_hf_token()), "hf_token_source": get_hf_token_source()})
+
+
+@app.route("/api/models/preload", methods=["GET"])
+def preload_status():
+    """Status of the persistent model pool (loaded/loading/scheduled unload)."""
+    return jsonify(_preload_status())
+
+
+@app.route("/api/models/preload", methods=["POST"])
+def preload_models():
+    """Load (or keep) the Whisper model in the persistent pool worker."""
+    payload = request.get_json(silent=True) or {}
+    defaults = get_app_defaults()
+    model = payload.get("model") or payload.get("whisper_model") or defaults.get("model") or "large-v3-turbo"
+    device = payload.get("device") or defaults.get("device") or "cuda"
+    compute = payload.get("compute_type") or payload.get("compute") or defaults.get("compute_type") or "int8"
+    try:
+        _validate_whisper_model(model)
+        _validate_choice("device", device, ALLOWED_DEVICES)
+        _validate_choice("compute_type", compute, ALLOWED_COMPUTE_TYPES)
+    except ValueError as e:
+        abort(400, str(e))
+    if _MODEL_POOL.get("active_job_id"):
+        abort(409, "Модельный воркер занят заданием; дождитесь завершения или выгрузите после")
+    if not _ensure_model_pool():
+        abort(500, "Could not start model worker")
+    _cancel_unload_timer()
+    key = (model, device, compute)
+    if _MODEL_POOL.get("loaded_key") == key:
+        return jsonify(_preload_status())
+    ev = threading.Event()
+    with _MODEL_POOL["lock"]:
+        _MODEL_POOL["load_event"] = ev
+        _MODEL_POOL["load_error"] = None
+        _MODEL_POOL["loading"] = True
+    try:
+        _MODEL_POOL["cmd_q"].put(("load", key))
+        if not ev.wait(timeout=600):
+            abort(500, "Model load timed out")
+        if _MODEL_POOL.get("load_error"):
+            abort(500, f"Model load failed: {_MODEL_POOL['load_error']}")
+    finally:
+        with _MODEL_POOL["lock"]:
+            _MODEL_POOL["loading"] = False
+    return jsonify(_preload_status())
+
+
+@app.route("/api/models/unload", methods=["POST"])
+def unload_models():
+    """Unload models now (stop persistent worker, free VRAM)."""
+    _unload_models_now()
+    return jsonify(_preload_status())
+
+
+@app.route("/api/models/heartbeat", methods=["POST"])
+def preload_heartbeat():
+    """User is present on the page: cancel scheduled auto-unload."""
+    _cancel_unload_timer()
+    return jsonify(_preload_status())
+
+
+@app.route("/api/models/unload-schedule", methods=["POST"])
+def preload_unload_schedule():
+    """User left the page (beacon): auto-unload models in 5 minutes unless heartbeat resumes."""
+    if _pool_is_running():
+        _schedule_unload(UNLOAD_DELAY_SEC)
+    return jsonify(_preload_status())
 
 
 @app.route("/api/models", methods=["GET"])
