@@ -402,7 +402,9 @@
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
       $('storage-status').textContent =
-        `Хранилище: source ${d.source || 0} · MP3 ${d.result_mp3 || 0} · ${d.bytes_mb || 0} МБ` +
+        `Хранилище (${d.backend === 'albion' ? 'Альбион Диск' : 'локально'}): source ${d.source || 0} · MP3 ${d.result_mp3 || 0} · ${d.bytes_mb || 0} МБ` +
+        (d.uploaded ? ` · выгружено ${d.uploaded}` : '') +
+        (d.upload_failed ? ` · ошибок выгрузки ${d.upload_failed}` : '') +
         (d.expired ? ` · истекло ${d.expired}` : '') +
         (d.inbox_files ? ` · inbox ${d.inbox_files}` : '');
     } catch (e) { $('storage-status').textContent = 'Хранилище: ошибка — ' + e.message; }

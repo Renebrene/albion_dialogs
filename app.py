@@ -341,6 +341,19 @@ def _ensure_result_mp3(job_id: str, src_path: str) -> Path:
         size_bytes=_size, sample_rate=44100, channels=2, bitrate=320000,
         expires_at=_expires, replace_kind=True,
     )
+    try:
+        with _db_connect() as _conn:
+            _artifact_row = _conn.execute(
+                "SELECT id FROM artifacts WHERE job_id = ? AND kind = 'result_mp3' AND deleted_at IS NULL"
+                " ORDER BY created_at DESC LIMIT 1", (job_id,)
+            ).fetchone()
+    except Exception:
+        _artifact_row = None
+    if _artifact_row:
+        _job = get_job_record(job_id) or {}
+        _disp = (_job.get("name") or _job.get("filename") or job_id).strip()
+        _disp = f"{Path(_disp).stem}.mp3"
+        _enqueue_albion_upload(_artifact_row["id"], str(dst), _disp, _ttl_days)
     return dst
 
 
@@ -369,9 +382,9 @@ def _register_artifact(job_id: str, kind: str, storage_path: str, fmt: str,
                        size_bytes: int = 0, sha256: str = "", display_name: str = "",
                        sample_rate: Optional[int] = None, channels: Optional[int] = None,
                        bitrate: Optional[int] = None, expires_at: Optional[float] = None,
-                       replace_kind: bool = False) -> str:
+                       replace_kind: bool = False, artifact_id: Optional[str] = None) -> str:
     """Insert an artifact row; optionally replaces previous live rows of same kind."""
-    artifact_id = str(uuid.uuid4())
+    artifact_id = artifact_id or str(uuid.uuid4())
     try:
         with _db_connect() as conn:
             if replace_kind:
@@ -476,7 +489,9 @@ def _store_upload_as_source(job_id: str, inbox_path: Path, original_filename: st
         sample_rate=16000, channels=1,
         expires_at=time.time() + max(1, ttl_days) * 86400,
         replace_kind=True,
+        artifact_id=artifact_id,
     )
+    _enqueue_albion_upload(artifact_id, flac_path, original_filename, ttl_days)
     return flac_path, duration, original_size
 
 
@@ -485,7 +500,7 @@ def _purge_job_artifacts(job_id: str) -> None:
     try:
         with _db_connect() as conn:
             rows = conn.execute(
-                "SELECT id, storage, storage_path FROM artifacts WHERE job_id = ? AND deleted_at IS NULL",
+                "SELECT id, storage, storage_path, remote_id FROM artifacts WHERE job_id = ? AND deleted_at IS NULL",
                 (job_id,),
             ).fetchall()
             for row in rows:
@@ -494,6 +509,8 @@ def _purge_job_artifacts(job_id: str) -> None:
                         Path(row["storage_path"]).unlink(missing_ok=True)
                     except OSError:
                         pass
+                if row["remote_id"]:
+                    _albion_delete(row["remote_id"])
             conn.execute(
                 "UPDATE artifacts SET deleted_at = ? WHERE job_id = ? AND deleted_at IS NULL",
                 (time.time(), job_id),
@@ -535,6 +552,8 @@ def cleanup_expired_storage() -> dict:
         try:
             if (row["storage"] or "local") == "local" and row["storage_path"]:
                 Path(row["storage_path"]).unlink(missing_ok=True)
+            if row["remote_id"]:
+                _albion_delete(row["remote_id"])
             with _db_connect() as conn:
                 conn.execute("UPDATE artifacts SET deleted_at = ? WHERE id = ?", (now, row["id"]))
                 conn.commit()
@@ -691,6 +710,14 @@ def init_db() -> None:
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_job ON artifacts(job_id)")
+        art_cols = [row[1] for row in conn.execute("PRAGMA table_info(artifacts)").fetchall()]
+        for _col, _decl in (
+            ("sync_status", "TEXT NOT NULL DEFAULT 'local'"),
+            ("remote_id", "TEXT NOT NULL DEFAULT ''"),
+            ("remote_url", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if _col not in art_cols:
+                conn.execute(f"ALTER TABLE artifacts ADD COLUMN {_col} {_decl}")
         conn.commit()
 
         # Legacy backfill: existing jobs get a source artifact (expires_at NULL = keep)
@@ -1170,6 +1197,171 @@ def get_albion_base_url() -> str:
     """Effective Albion base URL: saved setting or ALBION_BASE_URL env."""
     saved = str(get_app_defaults().get("albion_base_url") or "").strip().rstrip("/")
     return saved or str(os.environ.get("ALBION_BASE_URL") or "").strip().rstrip("/")
+
+
+# ---------- Albion Disk storage backend (integration API v1) ----------
+_ALBION_UPLOAD_QUEUE = None
+_ALBION_WORKER_LOCK = threading.Lock()
+
+
+def _albion_config():
+    """Return (base, token) when albion storage is enabled and configured."""
+    try:
+        if str(get_app_defaults().get("storage_backend") or "local") != "albion":
+            return None
+    except Exception:
+        return None
+    base = get_albion_base_url()
+    token = get_albion_token()
+    if not base or not token:
+        return None
+    return base, token
+
+
+def _albion_upload(path: str, display_name: str, ttl_days: int = 90):
+    """Upload one file to Albion Disk; return response dict or raise."""
+    import requests
+    cfg = _albion_config()
+    if not cfg:
+        raise RuntimeError("Альбион Диск не настроен")
+    base, token = cfg
+    p = Path(path)
+    if not p.exists():
+        raise RuntimeError("Файл не найден")
+    with open(p, "rb") as fh:
+        resp = requests.post(
+            base + "/api/v1/integration/upload",
+            headers={"X-API-Key": token},
+            files={"file": (p.name, fh, "application/octet-stream")},
+            data={"display_name": (display_name or p.name)[:255], "ttl_days": str(max(1, int(ttl_days)))},
+            timeout=600,
+        )
+    if resp.status_code >= 400:
+        detail = ""
+        try:
+            detail = (resp.json() or {}).get("error") or ""
+        except Exception:
+            detail = (resp.text or "")[:200]
+        raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+    return resp.json() or {}
+
+
+def _albion_delete(remote_id: str) -> bool:
+    import requests
+    cfg = _albion_config()
+    if not cfg or not remote_id:
+        return False
+    base, token = cfg
+    try:
+        resp = requests.delete(
+            base + f"/api/v1/integration/files/{remote_id}",
+            headers={"X-API-Key": token}, timeout=30,
+        )
+        return resp.status_code < 400
+    except Exception:
+        return False
+
+
+def _albion_download_response(remote_id: str, download_name: str, mimetype: str):
+    """Stream a remote file from Albion through the server (token stays server-side)."""
+    import requests
+    cfg = _albion_config()
+    if not cfg:
+        abort(404, "Remote storage is not configured")
+    base, token = cfg
+    try:
+        resp = requests.get(
+            base + f"/api/v1/integration/files/{remote_id}/download",
+            headers={"X-API-Key": token}, stream=True, timeout=60,
+        )
+    except Exception as e:
+        abort(502, f"Хранилище недоступно: {e}")
+    if resp.status_code >= 400:
+        abort(404, "Файл не найден в хранилище")
+
+    def generate():
+        try:
+            for chunk in resp.iter_content(chunk_size=1024 * 256):
+                if chunk:
+                    yield chunk
+        finally:
+            resp.close()
+
+    from urllib.parse import quote
+    ascii_name = secure_filename(download_name) or "audio"
+    if not Path(ascii_name).suffix:
+        ascii_name += Path(download_name).suffix or ""
+    disposition = (
+        f'attachment; filename="{ascii_name}"; '
+        f"filename*=UTF-8''{quote(download_name, safe='')}"
+    )
+    return Response(
+        stream_with_context(generate()),
+        mimetype=mimetype,
+        headers={"Content-Disposition": disposition},
+    )
+
+
+def _update_artifact_sync(artifact_id: str, status: str, remote_id: str = "", remote_url: str = "") -> None:
+    try:
+        with _db_connect() as conn:
+            conn.execute(
+                "UPDATE artifacts SET sync_status = ?, remote_id = ?, remote_url = ? WHERE id = ?",
+                (status, remote_id or "", remote_url or "", artifact_id),
+            )
+            conn.commit()
+    except Exception as e:
+        app.logger.warning(f"Artifact sync update failed: {e}")
+
+
+def _albion_worker_loop(q) -> None:
+    while True:
+        item = q.get()
+        try:
+            artifact_id, path, display_name, ttl_days = item
+            if not _albion_config():
+                _update_artifact_sync(artifact_id, "local")
+                continue
+            data = _albion_upload(path, display_name, ttl_days)
+            _update_artifact_sync(
+                artifact_id, "uploaded",
+                str(data.get("file_id") or ""), str(data.get("url") or ""),
+            )
+            app.logger.info(f"Uploaded artifact {artifact_id} to Albion Disk")
+        except Exception as e:
+            app.logger.warning(f"Albion upload failed: {e}")
+            _update_artifact_sync(item[0], "failed")
+        finally:
+            q.task_done()
+
+
+def _enqueue_albion_upload(artifact_id: str, path: str, display_name: str, ttl_days: int) -> None:
+    """Queue artifact upload when Albion storage is selected."""
+    global _ALBION_UPLOAD_QUEUE
+    if not _albion_config():
+        return
+    import queue as queue_mod
+    with _ALBION_WORKER_LOCK:
+        if _ALBION_UPLOAD_QUEUE is None:
+            _ALBION_UPLOAD_QUEUE = queue_mod.Queue()
+            threading.Thread(
+                target=_albion_worker_loop, args=(_ALBION_UPLOAD_QUEUE,),
+                name="albion-uploader", daemon=True,
+            ).start()
+        _ALBION_UPLOAD_QUEUE.put((artifact_id, str(path), display_name or "", max(1, int(ttl_days))))
+
+
+def _artifact_remote_id(job_id: str, kind: str) -> str:
+    try:
+        with _db_connect() as conn:
+            row = conn.execute(
+                "SELECT remote_id FROM artifacts WHERE job_id = ? AND kind = ?"
+                " AND deleted_at IS NULL AND remote_id != '' ORDER BY created_at DESC LIMIT 1",
+                (job_id, kind),
+            ).fetchone()
+        return (row["remote_id"] if row else "") or ""
+    except Exception:
+        return ""
 
 
 def _restore_saved_hf_token_to_env() -> None:
@@ -2552,6 +2744,10 @@ def get_job_file(job_id: str):
     
     stored_path = job.get("stored_path") or ""
     if not stored_path or not Path(stored_path).exists():
+        remote_source = _artifact_remote_id(job_id, "source")
+        if remote_source:
+            name = job.get("filename") or f"{job_id}.flac"
+            return _albion_download_response(remote_source, f"{Path(name).stem}.flac", "audio/flac")
         abort(404, "Source audio not found on server")
     
     name = job.get("filename") or Path(stored_path).name
@@ -3452,6 +3648,11 @@ def download_result_audio(job_id: str):
 
     mp3_path = _result_mp3_path(job_id)
     if not mp3_path.exists():
+        remote_result = _artifact_remote_id(job_id, "result_mp3")
+        if remote_result:
+            _raw_base = (job.get("name") or job.get("filename") or "transcription").strip()
+            _base_name = secure_filename(_raw_base.rsplit(".", 1)[0]) or "transcription"
+            return _albion_download_response(remote_result, f"{_base_name}.mp3", "audio/mpeg")
         stored_path = job.get("stored_path") or ""
         if not stored_path or not Path(stored_path).exists():
             abort(404, "Original file not found on server")
@@ -3909,16 +4110,21 @@ def storage_status():
     """Storage overview: artifact counts/sizes, expired items, inbox backlog."""
     now = time.time()
     result = {"source": 0, "result_mp3": 0, "working": 0, "expired": 0,
-              "bytes": 0, "inbox_files": 0, "expires_soon": 0}
+              "bytes": 0, "inbox_files": 0, "expires_soon": 0,
+              "uploaded": 0, "upload_failed": 0}
     try:
         with _db_connect() as conn:
             rows = conn.execute(
-                "SELECT kind, size_bytes, expires_at FROM artifacts WHERE deleted_at IS NULL"
+                "SELECT kind, size_bytes, expires_at, sync_status FROM artifacts WHERE deleted_at IS NULL"
             ).fetchall()
         for row in rows:
             kind = row["kind"] or "other"
             result[kind] = result.get(kind, 0) + 1
             result["bytes"] += int(row["size_bytes"] or 0)
+            if row["sync_status"] == "uploaded":
+                result["uploaded"] += 1
+            elif row["sync_status"] == "failed":
+                result["upload_failed"] += 1
             if row["expires_at"] and row["expires_at"] < now:
                 result["expired"] += 1
             elif row["expires_at"] and row["expires_at"] < now + 86400:
@@ -3927,6 +4133,7 @@ def storage_status():
     except Exception as e:
         return jsonify({"error": str(e), "code": 500}), 500
     result["bytes_mb"] = round(result["bytes"] / 1048576, 1)
+    result["backend"] = "albion" if _albion_config() else "local"
     return jsonify(result)
 
 
@@ -3943,7 +4150,7 @@ def job_artifacts(job_id: str):
     with _db_connect() as conn:
         rows = conn.execute(
             "SELECT id, kind, format, sample_rate, channels, bitrate, size_bytes, storage,"
-            " display_name, created_at, expires_at FROM artifacts"
+            " display_name, created_at, expires_at, sync_status, remote_id, remote_url FROM artifacts"
             " WHERE job_id = ? AND deleted_at IS NULL ORDER BY created_at",
             (job_id,),
         ).fetchall()
