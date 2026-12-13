@@ -308,6 +308,10 @@ DB_PATH = DATA_DIR / "albion_dialogs.db"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+INBOX_DIR = UPLOADS_DIR / "inbox"
+INBOX_DIR.mkdir(parents=True, exist_ok=True)
+SOURCE_DIR = DATA_DIR / "storage" / "source"
+SOURCE_DIR.mkdir(parents=True, exist_ok=True)
 
 # Processed-audio results (MP3 320 kbps stereo), one per job
 RESULT_AUDIO_DIR = DATA_DIR / "result_audio"
@@ -323,6 +327,20 @@ def _ensure_result_mp3(job_id: str, src_path: str) -> Path:
     from denoise_audio import to_mp3_320_stereo
     dst = _result_mp3_path(job_id)
     to_mp3_320_stereo(src_path, str(dst))
+    try:
+        _ttl_days = int(get_app_defaults().get("result_ttl_days", 3))
+    except Exception:
+        _ttl_days = 3
+    _expires = time.time() + (_ttl_days * 86400 if _ttl_days > 0 else 3600)
+    try:
+        _size = dst.stat().st_size if dst.exists() else 0
+    except Exception:
+        _size = 0
+    _register_artifact(
+        job_id, "result_mp3", str(dst), "mp3",
+        size_bytes=_size, sample_rate=44100, channels=2, bitrate=320000,
+        expires_at=_expires, replace_kind=True,
+    )
     return dst
 
 
@@ -336,6 +354,249 @@ def _apply_loudness_if_enabled(src_path: str, enabled: bool, work_dir: str):
     dst = str(work / f"{Path(src_path).stem}.loudnorm.wav")
     normalize_loudness(src_path, dst)
     return dst, dst
+
+
+def _sha256_file(path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _register_artifact(job_id: str, kind: str, storage_path: str, fmt: str,
+                       size_bytes: int = 0, sha256: str = "", display_name: str = "",
+                       sample_rate: Optional[int] = None, channels: Optional[int] = None,
+                       bitrate: Optional[int] = None, expires_at: Optional[float] = None,
+                       replace_kind: bool = False) -> str:
+    """Insert an artifact row; optionally replaces previous live rows of same kind."""
+    artifact_id = str(uuid.uuid4())
+    try:
+        with _db_connect() as conn:
+            if replace_kind:
+                conn.execute(
+                    "DELETE FROM artifacts WHERE job_id = ? AND kind = ?",
+                    (job_id, kind),
+                )
+            conn.execute(
+                """INSERT INTO artifacts (
+                    id, job_id, kind, format, sample_rate, channels, bitrate,
+                    size_bytes, sha256, storage, storage_path, display_name,
+                    created_at, expires_at, deleted_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (artifact_id, job_id, kind, fmt, sample_rate, channels, bitrate,
+                 int(size_bytes or 0), sha256 or "", "local", storage_path,
+                 display_name or "", time.time(), expires_at, None),
+            )
+            conn.commit()
+    except Exception as e:
+        app.logger.warning(f"Artifact registration failed: {e}")
+    return artifact_id
+
+
+def _ingest_to_source_flac(src_path: str, display_name: str = ""):
+    """Probe media, extract best audio track, convert to FLAC 16k mono master.
+
+    Returns (artifact_id_without_registration_path, flac_path, duration, sha256, size).
+    Raises ValueError with user-facing message when no audio stream / invalid media.
+    Caller registers the artifact row after job creation and deletes the inbox file.
+    """
+    import subprocess
+    probe = subprocess.run(
+        ["ffprobe", "-v", "quiet", "-show_streams", "-of", "json", src_path],
+        capture_output=True, text=True, timeout=60,
+    )
+    if probe.returncode != 0:
+        raise ValueError("Invalid audio/video file")
+    try:
+        streams = (json.loads(probe.stdout or "{}") or {}).get("streams") or []
+    except Exception:
+        streams = []
+    if not any(s.get("codec_type") == "audio" for s in streams):
+        raise ValueError("Файл не содержит аудиодорожки")
+    artifact_id = str(uuid.uuid4())
+    dst = SOURCE_DIR / f"{artifact_id}.flac"
+    conv = subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src_path,
+         "-vn", "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "flac", str(dst)],
+        capture_output=True, text=True, timeout=7200,
+    )
+    if conv.returncode != 0 or not dst.exists():
+        raise ValueError("Не удалось извлечь/конвертировать аудио: " + (conv.stderr or "")[-300:])
+    duration = get_media_duration(str(dst))
+    size = dst.stat().st_size if dst.exists() else 0
+    sha = _sha256_file(str(dst)) if size else ""
+    return artifact_id, str(dst), duration, sha, size
+
+
+def _max_upload_bytes() -> int:
+    try:
+        mb = int(get_app_defaults().get("max_upload_mb", 1024))
+    except Exception:
+        mb = 1024
+    return max(16, mb) * 1024 * 1024
+
+
+def _check_upload_size(path: Path) -> int:
+    """Return file size; raise ValueError when it exceeds the configured limit."""
+    size = path.stat().st_size if path.exists() else 0
+    limit = _max_upload_bytes()
+    if size > limit:
+        path.unlink(missing_ok=True)
+        raise ValueError(
+            f"Файл слишком большой: {size / 1048576:.1f} МБ (лимит {limit // 1048576} МБ)"
+        )
+    if size == 0:
+        path.unlink(missing_ok=True)
+        raise ValueError("Пустой файл")
+    return size
+
+
+def _store_upload_as_source(job_id: str, inbox_path: Path, original_filename: str):
+    """Convert an inbox upload into the FLAC source master and register it.
+
+    Returns (flac_path, duration, original_size). The inbox file is removed.
+    """
+    original_size = inbox_path.stat().st_size if inbox_path.exists() else 0
+    artifact_id, flac_path, duration, sha, flac_size = _ingest_to_source_flac(
+        str(inbox_path), original_filename
+    )
+    try:
+        inbox_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        ttl_days = int(get_app_defaults().get("source_ttl_days", 7))
+    except Exception:
+        ttl_days = 7
+    _register_artifact(
+        job_id, "source", flac_path, "flac",
+        size_bytes=flac_size, sha256=sha, display_name=original_filename,
+        sample_rate=16000, channels=1,
+        expires_at=time.time() + max(1, ttl_days) * 86400,
+        replace_kind=True,
+    )
+    return flac_path, duration, original_size
+
+
+def _purge_job_artifacts(job_id: str) -> None:
+    """Delete local files and mark artifact rows of a removed job."""
+    try:
+        with _db_connect() as conn:
+            rows = conn.execute(
+                "SELECT id, storage, storage_path FROM artifacts WHERE job_id = ? AND deleted_at IS NULL",
+                (job_id,),
+            ).fetchall()
+            for row in rows:
+                if (row["storage"] or "local") == "local" and row["storage_path"]:
+                    try:
+                        Path(row["storage_path"]).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            conn.execute(
+                "UPDATE artifacts SET deleted_at = ? WHERE job_id = ? AND deleted_at IS NULL",
+                (time.time(), job_id),
+            )
+            conn.commit()
+    except Exception as e:
+        app.logger.warning(f"Artifact purge failed for {job_id}: {e}")
+
+
+def cleanup_expired_storage() -> dict:
+    """Retention worker: remove expired inbox files, artifacts and transcripts."""
+    now = time.time()
+    stats = {"inbox": 0, "artifacts": 0, "transcripts": 0, "jobs": 0}
+
+    # 1. Abandoned inbox uploads (failed conversion) live at most 1 day
+    try:
+        for path in INBOX_DIR.glob("*.inbox"):
+            try:
+                if now - path.stat().st_mtime > 86400:
+                    path.unlink(missing_ok=True)
+                    stats["inbox"] += 1
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+    # 2. Expired artifacts (source / result MP3 / working)
+    expired = []
+    try:
+        with _db_connect() as conn:
+            expired = conn.execute(
+                "SELECT * FROM artifacts WHERE deleted_at IS NULL AND expires_at IS NOT NULL AND expires_at < ?",
+                (now,),
+            ).fetchall()
+    except Exception as e:
+        app.logger.warning(f"Retention artifact scan failed: {e}")
+
+    for row in expired:
+        try:
+            if (row["storage"] or "local") == "local" and row["storage_path"]:
+                Path(row["storage_path"]).unlink(missing_ok=True)
+            with _db_connect() as conn:
+                conn.execute("UPDATE artifacts SET deleted_at = ? WHERE id = ?", (now, row["id"]))
+                conn.commit()
+            stats["artifacts"] += 1
+        except Exception as e:
+            app.logger.warning(f"Retention artifact delete failed: {e}")
+        if row["kind"] == "source":
+            # Source expired: the job disappears from the main list, transcript stays
+            job_id = row["job_id"]
+            try:
+                _job = get_job_record(job_id)
+                if _job and (_job.get("result") or "").strip():
+                    archive_transcription(job_id, source_deleted=True, file_deleted=True)
+            except Exception:
+                pass
+            _purge_job_artifacts(job_id)
+            try:
+                _result_mp3_path(job_id).unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                with _db_connect() as conn:
+                    conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+                    conn.execute(
+                        "UPDATE transcriptions SET file_deleted = 1, source_deleted = 1 WHERE id = ?",
+                        (job_id,),
+                    )
+                    conn.commit()
+                stats["jobs"] += 1
+            except Exception as e:
+                app.logger.warning(f"Retention job cleanup failed: {e}")
+
+    # 3. Expired transcripts (text)
+    try:
+        with _db_connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM transcriptions WHERE expires_at IS NOT NULL AND expires_at < ?",
+                (now,),
+            )
+            conn.commit()
+            stats["transcripts"] = cur.rowcount or 0
+    except Exception as e:
+        app.logger.warning(f"Retention transcript cleanup failed: {e}")
+
+    return stats
+
+
+def _start_retention_worker(interval: float = 3600.0) -> None:
+    """Start hourly retention cleanup in a daemon thread (main process only)."""
+    import threading
+
+    def loop():
+        while True:
+            try:
+                stats = cleanup_expired_storage()
+                if any(stats.values()):
+                    app.logger.info(f"Retention sweep: {stats}")
+            except Exception as e:
+                app.logger.warning(f"Retention sweep failed: {e}")
+            time.sleep(interval)
+
+    threading.Thread(target=loop, name="albion-retention", daemon=True).start()
 
 
 def _truthy(value: Any) -> bool:
@@ -401,10 +662,57 @@ def init_db() -> None:
                 finished_at REAL,
                 file_deleted INTEGER NOT NULL DEFAULT 0,
                 source_deleted INTEGER NOT NULL DEFAULT 0,
-                settings TEXT NOT NULL DEFAULT '{}'
+                settings TEXT NOT NULL DEFAULT '{}',
+                expires_at REAL
             )
         """)
+        tr_cols = [row[1] for row in conn.execute("PRAGMA table_info(transcriptions)").fetchall()]
+        if "expires_at" not in tr_cols:
+            conn.execute("ALTER TABLE transcriptions ADD COLUMN expires_at REAL")
+
+        # File artifacts: source audio / result MP3 with per-artifact TTL
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS artifacts (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT '',
+                format TEXT NOT NULL DEFAULT '',
+                sample_rate INTEGER,
+                channels INTEGER,
+                bitrate INTEGER,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT NOT NULL DEFAULT '',
+                storage TEXT NOT NULL DEFAULT 'local',
+                storage_path TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                created_at REAL,
+                expires_at REAL,
+                deleted_at REAL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_job ON artifacts(job_id)")
         conn.commit()
+
+        # Legacy backfill: existing jobs get a source artifact (expires_at NULL = keep)
+        try:
+            legacy_jobs = conn.execute("""
+                SELECT j.id, j.stored_path, j.filename, j.size FROM jobs j
+                WHERE j.stored_path != ''
+                  AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.job_id = j.id AND a.kind = 'source')
+            """).fetchall()
+            for row in legacy_jobs:
+                _fmt = Path(row["stored_path"]).suffix.lstrip(".").lower()
+                conn.execute(
+                    """INSERT INTO artifacts (
+                        id, job_id, kind, format, size_bytes, storage, storage_path,
+                        display_name, created_at, expires_at, deleted_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (str(uuid.uuid4()), row["id"], "source", _fmt, int(row["size"] or 0),
+                     "local", row["stored_path"], row["filename"] or "", time.time(), None, None),
+                )
+            conn.commit()
+        except Exception:
+            pass
 
 
 JOB_FIELDS = {
@@ -511,13 +819,18 @@ def archive_transcription(job_id: str, source_deleted: bool = False, file_delete
     
     model_name = (job.get("ollama_model") if job.get("use_ollama") else job.get("whisper_model")) or ""
     settings = job.get("settings") or "{}"
+    try:
+        _ttl_days = int(get_app_defaults().get("transcript_ttl_days", 180))
+    except Exception:
+        _ttl_days = 180
+    _expires_at = time.time() + max(30, _ttl_days) * 86400
     
     with _db_connect() as conn:
         conn.execute("""
             INSERT OR REPLACE INTO transcriptions (
                 id, job_id, name, filename, result, status, model, language,
-                created_at, finished_at, file_deleted, source_deleted, settings
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                created_at, finished_at, file_deleted, source_deleted, settings, expires_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (
             job_id,
             job_id,
@@ -532,6 +845,7 @@ def archive_transcription(job_id: str, source_deleted: bool = False, file_delete
             1 if is_file_deleted else 0,
             1 if is_source_deleted else 0,
             settings if isinstance(settings, str) else json.dumps(settings, ensure_ascii=False),
+            _expires_at,
         ))
         conn.commit()
 
@@ -613,6 +927,10 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "loudness": False,         # "Громче": loudnorm -16 LUFS / TP -1.5 dB (per-job checkbox)
     "storage_backend": "local",  # "local" | "albion" (медиахранилище АЛЬБИОН)
     "albion_base_url": "",       # адрес медиахранилища (albion-files), без завершающего /
+    "max_upload_mb": 1024,       # лимит размера одного загружаемого файла, МБ
+    "source_ttl_days": 7,        # срок хранения оригиналов (source audio)
+    "result_ttl_days": 3,        # срок хранения обработанных MP3 (0 = час грейса)
+    "transcript_ttl_days": 180,  # срок хранения текстовых расшифровок
 }
 
 
@@ -936,6 +1254,20 @@ def save_app_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
         current["albion_base_url"] = url
     if "loudness" in overrides:
         current["loudness"] = _truthy(overrides["loudness"])
+    for _field, _min, _max in (
+        ("max_upload_mb", 16, 5120),
+        ("source_ttl_days", 1, 90),
+        ("result_ttl_days", 0, 30),
+        ("transcript_ttl_days", 30, 3650),
+    ):
+        if _field in overrides:
+            try:
+                _v = int(float(overrides[_field]))
+            except (TypeError, ValueError):
+                raise ValueError(f"Invalid {_field}: {overrides[_field]!r} (expected integer {_min}..{_max})")
+            if not (_min <= _v <= _max):
+                raise ValueError(f"Invalid {_field}: {_v} (expected {_min}..{_max})")
+            current[_field] = _v
     if "comments" in overrides:
         current["comments"] = overrides["comments"] or ""
     if "name" in overrides:
@@ -1791,36 +2123,18 @@ def uploads():
     for file in files:
         original_filename = file.filename or "audio"
         
-        if not allowed_file(original_filename):
-            errors.append({
-                "filename": original_filename,
-                "error": "File type not allowed",
-                "allowed": sorted(ALLOWED_EXTENSIONS),
-            })
-            continue
-        
         job_id = str(uuid.uuid4())
-        unique_id = str(uuid.uuid4())[:8]
-        filename = secure_filename(original_filename)
-        safe_filename = f"{job_id[:8]}_{unique_id}_{filename}"
-        file_path = UPLOADS_DIR / safe_filename
+        inbox_path = INBOX_DIR / f"{uuid.uuid4().hex}.inbox"
+        file_path = None
         
         try:
-            file.save(file_path)
-            file_size = file_path.stat().st_size if file_path.exists() else 0
+            file.save(inbox_path)
+            file_size = _check_upload_size(inbox_path)
             
-            # Verify audio/video + get duration
-            import subprocess
-            probe = subprocess.run(
-                ["ffprobe", "-v", "quiet", "-show_format", "-show_streams", str(file_path)],
-                capture_output=True, text=True, timeout=30
+            # Extract best audio track -> FLAC 16k mono master, drop video container
+            file_path, duration, _orig_size = _store_upload_as_source(
+                job_id, inbox_path, original_filename
             )
-            if probe.returncode != 0:
-                file_path.unlink(missing_ok=True)
-                errors.append({"filename": original_filename, "error": "Invalid audio/video file"})
-                continue
-            
-            duration = get_media_duration(str(file_path))
             
             job_name = default_name or original_filename
             
@@ -1858,7 +2172,16 @@ def uploads():
             )
             created_jobs.append(get_job_record(job_id))
         except Exception as e:
-            file_path.unlink(missing_ok=True)
+            try:
+                inbox_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if file_path:
+                try:
+                    Path(file_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                _purge_job_artifacts(job_id)
             errors.append({"filename": original_filename, "error": str(e)})
     
     if not created_jobs and errors:
@@ -1879,9 +2202,6 @@ def transcribe():
         if file.filename == "":
             abort(400, "No file selected")
         
-        if not allowed_file(file.filename):
-            abort(400, f"File type not allowed. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
-        
         # Get form parameters
         model_size = request.form.get("model", "large-v3-turbo")
         language = request.form.get("language", None)
@@ -1901,27 +2221,18 @@ def transcribe():
         
         # Register job + persistent record
         job_id = request.form.get("job_id") or str(uuid.uuid4())
-        unique_id = str(uuid.uuid4())[:8]
-        
-        # Save uploaded file to persistent uploads directory
-        filename = secure_filename(file.filename)
-        original_filename = file.filename or filename
-        safe_filename = f"{job_id[:8]}_{unique_id}_{filename}"
-        file_path = UPLOADS_DIR / safe_filename
-        file.save(file_path)
-        
-        file_size = file_path.stat().st_size if file_path.exists() else 0
-        
-        # Ensure ffmpeg processes the file
-        # Verify it's a valid audio/video file
-        import subprocess
-        probe = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-show_format", "-show_streams", str(file_path)],
-            capture_output=True, text=True, timeout=30
-        )
-        if probe.returncode != 0:
-            file_path.unlink(missing_ok=True)
-            abort(400, "Invalid audio/video file")
+        original_filename = file.filename or "audio"
+        inbox_path = INBOX_DIR / f"{uuid.uuid4().hex}.inbox"
+        file.save(inbox_path)
+        try:
+            file_size = _check_upload_size(inbox_path)
+            # Extract best audio track -> FLAC 16k mono master
+            file_path, duration, _orig_size = _store_upload_as_source(
+                job_id, inbox_path, original_filename
+            )
+        except ValueError as e:
+            inbox_path.unlink(missing_ok=True)
+            abort(400, str(e))
         
         # Persistent job record
         create_job_record(
@@ -1930,6 +2241,7 @@ def transcribe():
             filename=original_filename,
             stored_path=str(file_path),
             size=file_size,
+            duration=duration,
             comments=comments,
             language=language or "auto",
             device=device,
@@ -2185,6 +2497,9 @@ def delete_jobs():
             # Save/keep transcription in archive BEFORE removing job + file
             archive_transcription(job_id, source_deleted=True, file_deleted=True)
             
+            # Remove source/result files and mark artifact rows
+            _purge_job_artifacts(job_id)
+            
             # Remove original uploaded file + result MP3 artifact
             stored_path = job.get("stored_path") or ""
             if stored_path:
@@ -2230,19 +2545,24 @@ def get_job(job_id: str):
 
 @app.route("/api/jobs/<job_id>/file", methods=["GET"])
 def get_job_file(job_id: str):
-    """Download original uploaded file for a job."""
+    """Download the stored source audio master (FLAC) for a job."""
     job = get_job_record(job_id)
     if job is None:
         abort(404, f"Job not found: {job_id}")
     
     stored_path = job.get("stored_path") or ""
     if not stored_path or not Path(stored_path).exists():
-        abort(404, "Original file not found on server")
+        abort(404, "Source audio not found on server")
+    
+    name = job.get("filename") or Path(stored_path).name
+    suffix = Path(stored_path).suffix
+    if suffix and not name.lower().endswith(suffix.lower()):
+        name = f"{Path(name).stem}{suffix}"
     
     return send_file(
         stored_path,
         as_attachment=True,
-        download_name=job.get("filename") or Path(stored_path).name,
+        download_name=name,
     )
 
 
@@ -2266,9 +2586,6 @@ def transcribe_stream():
     file = request.files["file"]
     if file.filename == "":
         abort(400, "No file selected")
-    
-    if not allowed_file(file.filename):
-        abort(400, f"File type not allowed. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
     
     # Parameters
     model_size = request.form.get("model", "large-v3-turbo")
@@ -2298,31 +2615,18 @@ def transcribe_stream():
     
     # Job + persistent record
     job_id = request.form.get("job_id") or str(uuid.uuid4())
-    unique_id = str(uuid.uuid4())[:8]
-    
-    # Save uploaded file to persistent uploads directory
-    filename = secure_filename(file.filename)
-    original_filename = file.filename or filename
-    safe_filename = f"{job_id[:8]}_{unique_id}_{filename}"
-    file_path = UPLOADS_DIR / safe_filename
-    file.save(file_path)
-    
-    file_size = file_path.stat().st_size if file_path.exists() else 0
-    
-    # Verify audio/video with ffprobe
-    import subprocess
+    original_filename = file.filename or "audio"
+    inbox_path = INBOX_DIR / f"{uuid.uuid4().hex}.inbox"
+    file.save(inbox_path)
     try:
-        probe = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-show_format", "-show_streams", str(file_path)],
-            capture_output=True, text=True, timeout=30
+        file_size = _check_upload_size(inbox_path)
+        # Extract best audio track -> FLAC 16k mono master
+        file_path, duration, _orig_size = _store_upload_as_source(
+            job_id, inbox_path, original_filename
         )
-    except Exception as e:
-        file_path.unlink(missing_ok=True)
-        abort(400, f"Could not probe file: {e}")
-    
-    if probe.returncode != 0:
-        file_path.unlink(missing_ok=True)
-        abort(400, "Invalid audio/video file")
+    except ValueError as e:
+        inbox_path.unlink(missing_ok=True)
+        abort(400, str(e))
     
     # Persistent job record
     create_job_record(
@@ -2331,6 +2635,7 @@ def transcribe_stream():
         filename=original_filename,
         stored_path=str(file_path),
         size=file_size,
+        duration=duration,
         comments=comments,
         language=language or "auto",
         device=device,
@@ -3599,6 +3904,52 @@ def get_models():
     })
 
 
+@app.route("/api/storage/status", methods=["GET"])
+def storage_status():
+    """Storage overview: artifact counts/sizes, expired items, inbox backlog."""
+    now = time.time()
+    result = {"source": 0, "result_mp3": 0, "working": 0, "expired": 0,
+              "bytes": 0, "inbox_files": 0, "expires_soon": 0}
+    try:
+        with _db_connect() as conn:
+            rows = conn.execute(
+                "SELECT kind, size_bytes, expires_at FROM artifacts WHERE deleted_at IS NULL"
+            ).fetchall()
+        for row in rows:
+            kind = row["kind"] or "other"
+            result[kind] = result.get(kind, 0) + 1
+            result["bytes"] += int(row["size_bytes"] or 0)
+            if row["expires_at"] and row["expires_at"] < now:
+                result["expired"] += 1
+            elif row["expires_at"] and row["expires_at"] < now + 86400:
+                result["expires_soon"] += 1
+        result["inbox_files"] = len(list(INBOX_DIR.glob("*.inbox")))
+    except Exception as e:
+        return jsonify({"error": str(e), "code": 500}), 500
+    result["bytes_mb"] = round(result["bytes"] / 1048576, 1)
+    return jsonify(result)
+
+
+@app.route("/api/storage/cleanup", methods=["POST"])
+def storage_cleanup():
+    """Run the retention sweep immediately."""
+    stats = cleanup_expired_storage()
+    return jsonify({"ok": True, "cleaned": stats})
+
+
+@app.route("/api/jobs/<job_id>/artifacts", methods=["GET"])
+def job_artifacts(job_id: str):
+    """List live artifacts of a job."""
+    with _db_connect() as conn:
+        rows = conn.execute(
+            "SELECT id, kind, format, sample_rate, channels, bitrate, size_bytes, storage,"
+            " display_name, created_at, expires_at FROM artifacts"
+            " WHERE job_id = ? AND deleted_at IS NULL ORDER BY created_at",
+            (job_id,),
+        ).fetchall()
+    return jsonify({"artifacts": [dict(r) for r in rows]})
+
+
 @app.route("/api/health", methods=["GET"])
 def health():
     """Health check endpoint."""
@@ -3612,6 +3963,8 @@ def health():
 if __name__ == "__main__":
     # Initialize Ollama models list
     get_ollama_models()
+    # Start retention sweeps (expired source/result audio, transcripts, inbox)
+    _start_retention_worker()
     # Run Flask app
     app.run(
         host=APP_HOST,

@@ -178,6 +178,37 @@
   </section>
 
   <section class="card">
+    <h2>Загрузка и сроки хранения</h2>
+    <p class="desc">Приём любых аудио- и видеофайлов с извлечением аудиодорожки и конвертацией в FLAC-мастер (16 кГц, mono). Видео на сервере не хранится. Сроки применяются автоматической очисткой раз в час.</p>
+    <div class="row2">
+      <div class="field">
+        <label for="set-max-upload">Максимальный размер файла, МБ</label>
+        <input type="number" id="set-max-upload" min="16" max="5120" step="1" value="1024">
+        <div class="hint">16–5120 МБ, по умолчанию 1024 МБ (1 ГБ). Проверяется после приёма файла.</div>
+      </div>
+      <div class="field">
+        <label for="set-source-ttl">Хранить оригинал (source), дней</label>
+        <input type="number" id="set-source-ttl" min="1" max="90" step="1" value="7">
+        <div class="hint">1–90 дней. По истечении задание убирается из списка, расшифровка остаётся.</div>
+      </div>
+      <div class="field">
+        <label for="set-result-ttl">Хранить результат (MP3 320), дней</label>
+        <input type="number" id="set-result-ttl" min="0" max="30" step="1" value="3">
+        <div class="hint">0–30 дней. 0 — результат доступен только 1 час после создания.</div>
+      </div>
+      <div class="field">
+        <label for="set-transcript-ttl">Хранить расшифровки, дней</label>
+        <input type="number" id="set-transcript-ttl" min="30" max="3650" step="1" value="180">
+        <div class="hint">30–3650 дней. Текст переживает удаление аудио.</div>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn secondary btn-small" id="storage-cleanup-btn" type="button">Очистить истёкшее сейчас</button>
+      <span class="status-note" id="storage-status">Хранилище: —</span>
+    </div>
+  </section>
+
+  <section class="card">
     <h2>Хранение файлов и медиахранилище «Альбион Диск»</h2>
     <p class="desc">Где хранить загруженные и обработанные аудиофайлы. Сейчас работает локальный диск проекта; «Альбион Диск» (albion-files) подключается по интеграционному API v1: токен с правами upload/download/delete, привязанный к отдельной папке хранилища.</p>
     <div class="field">
@@ -270,6 +301,10 @@
       $('set-diarization-engine').value = s.diarization_engine || 'nemotron';
       $('set-num-speakers').value = (s.num_speakers == null || s.num_speakers === -1) ? '' : s.num_speakers;
       $('set-threshold').value = s.diarization_threshold ?? 0.5;
+      $('set-max-upload').value = s.max_upload_mb ?? 1024;
+      $('set-source-ttl').value = s.source_ttl_days ?? 7;
+      $('set-result-ttl').value = s.result_ttl_days ?? 3;
+      $('set-transcript-ttl').value = s.transcript_ttl_days ?? 180;
       $('set-storage-backend').value = s.storage_backend || 'local';
       $('set-albion-url').value = sd.albion_base_url || s.albion_base_url || '';
       $('hf-token-status').textContent = sd.hf_token_set ? ('Токен задан' + (sd.hf_token_source ? ' · ' + sd.hf_token_source : '')) : 'Токен не задан';
@@ -297,6 +332,10 @@
       diarization_engine: $('set-diarization-engine').value,
       num_speakers: (() => { const v = $('set-num-speakers').value.trim(); return v === '' ? -1 : parseInt(v, 10); })(),
       diarization_threshold: $('set-threshold').value === '' ? 0.5 : parseFloat($('set-threshold').value),
+      max_upload_mb: parseInt($('set-max-upload').value, 10) || 1024,
+      source_ttl_days: parseInt($('set-source-ttl').value, 10) || 7,
+      result_ttl_days: (() => { const v = parseInt($('set-result-ttl').value, 10); return Number.isFinite(v) ? v : 3; })(),
+      transcript_ttl_days: parseInt($('set-transcript-ttl').value, 10) || 180,
       storage_backend: $('set-storage-backend').value,
       albion_base_url: $('set-albion-url').value.trim(),
     };
@@ -357,6 +396,30 @@
       box.textContent = lines.join('\n');
     } catch (e) { box.textContent = '✗ ' + e.message; }
   }
+  async function loadStorageStatus() {
+    try {
+      const r = await fetch('/api/storage/status');
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+      $('storage-status').textContent =
+        `Хранилище: source ${d.source || 0} · MP3 ${d.result_mp3 || 0} · ${d.bytes_mb || 0} МБ` +
+        (d.expired ? ` · истекло ${d.expired}` : '') +
+        (d.inbox_files ? ` · inbox ${d.inbox_files}` : '');
+    } catch (e) { $('storage-status').textContent = 'Хранилище: ошибка — ' + e.message; }
+  }
+  async function runCleanup() {
+    const btn = $('storage-cleanup-btn');
+    btn.disabled = true;
+    try {
+      const r = await fetch('/api/storage/cleanup', { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+      const c = d.cleaned || {};
+      setStatus(`Очистка выполнена: файлов ${c.artifacts || 0}, заданий ${c.jobs || 0}, расшифровок ${c.transcripts || 0}, inbox ${c.inbox || 0}`, true);
+      await loadStorageStatus();
+    } catch (e) { setStatus('Ошибка очистки: ' + e.message, false); }
+    finally { btn.disabled = false; }
+  }
   $('set-model-type').addEventListener('change', updateModelTypeVisibility);
   $('set-diarization-engine').addEventListener('change', updateDiarizationState);
   $('set-layout').addEventListener('change', () => {
@@ -369,7 +432,9 @@
   $('albion-token-save').addEventListener('click', () => tokenAction('albion', 'save'));
   $('albion-token-clear').addEventListener('click', () => tokenAction('albion', 'clear'));
   $('albion-verify-btn').addEventListener('click', verifyAlbion);
+  $('storage-cleanup-btn').addEventListener('click', runCleanup);
   loadAll();
+  loadStorageStatus();
 </script>
 </body>
 </html>
