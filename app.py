@@ -136,6 +136,25 @@ ollama_models: list = []
 JOBS: Dict[str, Dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
 
+# GPU concurrency guard: one Whisper worker at a time (prevents VRAM OOM from
+# parallel large-model jobs); extra jobs wait in SSE status "queue".
+_GPU_SEMAPHORE = threading.Semaphore(1)
+_SYSTEM_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
+
+
+def _sweep_temp_dir(max_age_sec: int = 3600) -> None:
+    """Remove stale export temp files (older than max_age_sec)."""
+    try:
+        now = time.time()
+        for p in TEMP_DIR.glob("*"):
+            try:
+                if p.is_file() and now - p.stat().st_mtime > max_age_sec:
+                    p.unlink()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
 # Initialize Flask app
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
@@ -1089,7 +1108,10 @@ def stream_job_segments_process(
     import multiprocessing
     import queue as queue_mod
     
-    ctx = multiprocessing.get_context("spawn")
+    try:
+        ctx = multiprocessing.get_context("forkserver")
+    except ValueError:
+        ctx = multiprocessing.get_context("spawn")
     output_queue = ctx.Queue()
     cancel_event = ctx.Event()
     pause_event = ctx.Event()
@@ -2088,8 +2110,28 @@ def transcribe_stream():
         transcription_segments = []
         cleaned_path = None
         loud_path = None
+        gpu_acquired = False
         audio_for_processing = str(file_path)
         try:
+            _queued_notice = False
+            while not _GPU_SEMAPHORE.acquire(timeout=0.5):
+                with JOBS_LOCK:
+                    if JOBS.get(job_id, {}).get("stop"):
+                        break
+                if not _queued_notice:
+                    yield sse({"type": "status", "message": "Ожидание свободной видеокарты..."})
+                    _queued_notice = True
+            else:
+                gpu_acquired = True
+            with JOBS_LOCK:
+                _stop_now = bool(JOBS.get(job_id, {}).get("stop"))
+            if _stop_now:
+                if gpu_acquired:
+                    _GPU_SEMAPHORE.release()
+                    gpu_acquired = False
+                update_job(job_id, status="stopped", finished_at=time.time(), stopped=1, error="")
+                yield sse({"type": "done", "text": "", "stopped": True, "job_id": job_id})
+                return
             if noise_reduction and noise_reduction != "off":
                 try:
                     from denoise_audio import denoise_audio
@@ -2180,6 +2222,8 @@ def transcribe_stream():
             )
             yield sse({"type": "error", "message": str(e), "job_id": job_id})
         finally:
+            if gpu_acquired:
+                _GPU_SEMAPHORE.release()
             with JOBS_LOCK:
                 JOBS.pop(job_id, None)
             try:
@@ -2336,8 +2380,28 @@ def rerun_job_stream(job_id: str):
         transcription_segments = []
         cleaned_path = None
         loud_path = None
+        gpu_acquired = False
         audio_for_processing = stored_path
         try:
+            _queued_notice = False
+            while not _GPU_SEMAPHORE.acquire(timeout=0.5):
+                with JOBS_LOCK:
+                    if JOBS.get(job_id, {}).get("stop"):
+                        break
+                if not _queued_notice:
+                    yield sse({"type": "status", "message": "Ожидание свободной видеокарты..."})
+                    _queued_notice = True
+            else:
+                gpu_acquired = True
+            with JOBS_LOCK:
+                _stop_now = bool(JOBS.get(job_id, {}).get("stop"))
+            if _stop_now:
+                if gpu_acquired:
+                    _GPU_SEMAPHORE.release()
+                    gpu_acquired = False
+                update_job(job_id, status="stopped", finished_at=time.time(), stopped=1, error="")
+                yield sse({"type": "done", "text": "", "stopped": True, "job_id": job_id})
+                return
             if noise_reduction and noise_reduction != "off":
                 try:
                     from denoise_audio import denoise_audio
@@ -2424,6 +2488,8 @@ def rerun_job_stream(job_id: str):
             update_job(job_id, status="failed", error=str(e), finished_at=time.time())
             yield sse({"type": "error", "message": str(e), "job_id": job_id})
         finally:
+            if gpu_acquired:
+                _GPU_SEMAPHORE.release()
             with JOBS_LOCK:
                 JOBS.pop(job_id, None)
             try:
@@ -2618,7 +2684,13 @@ def rerun_job(job_id: str):
             app.logger.warning(f"Loudnorm skipped (sync rerun): {loud_err}")
             loud_path = None
 
+    _gpu_acquired = False
+    if not use_ollama:
+        _GPU_SEMAPHORE.acquire()
+        _gpu_acquired = True
+
     def _cleanup_cleaned():
+        nonlocal _gpu_acquired
         try:
             if cleaned_path and os.path.exists(cleaned_path):
                 os.unlink(cleaned_path)
@@ -2626,6 +2698,10 @@ def rerun_job(job_id: str):
                 os.unlink(loud_path)
         except Exception:
             pass
+        finally:
+            if _gpu_acquired:
+                _GPU_SEMAPHORE.release()
+                _gpu_acquired = False
 
     try:
         if use_ollama:
@@ -2854,6 +2930,7 @@ def download_result_audio(job_id: str):
 @app.route("/api/jobs/<job_id>/export", methods=["GET"])
 def export_job_result(job_id: str):
     """Download transcription result as txt/docx/pdf."""
+    _sweep_temp_dir()
     job = get_job_record(job_id)
     if job is None:
         abort(404, f"Job not found: {job_id}")
@@ -2894,6 +2971,7 @@ def export_job_result(job_id: str):
 @app.route("/api/export", methods=["POST"])
 def export():
     """API endpoint for exporting transcription to file."""
+    _sweep_temp_dir()
     try:
         data = request.get_json()
         if not data or "text" not in data:
@@ -2936,7 +3014,10 @@ def export():
 
 @app.route("/api/system", methods=["GET"])
 def system_status():
-    """System load + model + working status for footer."""
+    """System load + model + working status for footer (cached 4s: nvidia-smi spawn is costly)."""
+    _now = time.time()
+    if _SYSTEM_CACHE["data"] is not None and _now - _SYSTEM_CACHE["at"] < 4:
+        return jsonify(_SYSTEM_CACHE["data"])
     try:
         import psutil
         cpu_percent = psutil.cpu_percent(interval=0.05)
@@ -2998,7 +3079,7 @@ def system_status():
     else:
         status = "готов к работе"
     
-    return jsonify({
+    payload = {
         "status": status,
         "model": model_name,
         "active_jobs": active_count,
@@ -3009,7 +3090,9 @@ def system_status():
         "ram_used_gb": round(ram_used_gb, 1),
         "ram_total_gb": round(ram_total_gb, 1),
         "gpu": gpu,
-    })
+    }
+    _SYSTEM_CACHE.update({"at": time.time(), "data": payload})
+    return jsonify(payload)
 
 
 @app.route("/api/transcriptions", methods=["GET"])

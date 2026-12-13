@@ -237,13 +237,48 @@ def _denoise_channel(x, sr, floor_db=-18.0, dd=0.98, release=0.85,
     return y, bursts
 
 
+def _denoise_mono_chunked(x: np.ndarray, sr: int, cfg: dict, chunk_sec: float = 120.0, overlap_sec: float = 3.0) -> np.ndarray:
+    """Denoise long mono audio in overlapping chunks (bounded memory).
+
+    Whole-file STFT keeps several full-size float/complex matrices; for long
+    files that is multiple GB. Chunked processing with linear crossfade in
+    overlap regions keeps memory roughly constant and avoids boundary clicks.
+    """
+    chunk = max(1, int(chunk_sec * sr))
+    overlap = max(0, min(int(overlap_sec * sr), chunk // 2))
+    total = len(x)
+    out = np.zeros(total, dtype=np.float64)
+    weight = np.zeros(total, dtype=np.float64)
+    step = chunk - overlap if overlap else chunk
+    start = 0
+    while start < total:
+        end = min(total, start + chunk)
+        seg = x[start:end]
+        y, _ = _denoise_channel(seg, sr, **cfg)
+        w = np.ones(end - start, dtype=np.float64)
+        if overlap and start > 0:
+            w[:overlap] = np.linspace(0.0, 1.0, overlap, endpoint=False)
+        if overlap and end < total:
+            w[-overlap:] = np.linspace(1.0, 0.0, overlap, endpoint=False)
+        out[start:end] += y * w
+        weight[start:end] += w
+        if end >= total:
+            break
+        start += step
+    return out / np.maximum(weight, 1e-9)
+
+
 def denoise_wav_spectral(src: str, dst: str, cfg: Optional[Dict[str, Any]] = None) -> str:
     cfg = dict(cfg or {})
     x, sr = _read_wav(src)
     if x.shape[1] > 1:
         # mixdown to mono for ASR
         x = np.mean(x, axis=1, keepdims=True)
-    y, _ = _denoise_channel(x[:, 0], sr, **cfg)
+    mono = x[:, 0]
+    if len(mono) > 180 * sr:
+        y = _denoise_mono_chunked(mono, sr, cfg)
+    else:
+        y, _ = _denoise_channel(mono, sr, **cfg)
     _write_wav_float(dst, y.reshape(-1, 1), sr)
     return dst
 

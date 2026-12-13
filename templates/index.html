@@ -385,26 +385,26 @@
             <h3 style="margin-top:0;">Настройки задания</h3>
             
             <div class="form-group">
-                <label>Название задания</label>
-                <input type="text" id="job-setting-name" placeholder="Имя файла, если не задано">
+                <label for="job-setting-name">Название задания</label>
+                    <input type="text" id="job-setting-name" placeholder="Имя файла, если не задано">
             </div>
             
             <div class="form-group textarea-wrapper">
-                <label>Комментарий для модели</label>
-                <textarea id="job-setting-comments" placeholder="Добавьте комментарии или заметки об аудио, спикерах, контексте и т.д."></textarea>
+                <label for="job-setting-comments">Комментарий для модели</label>
+                    <textarea id="job-setting-comments" placeholder="Добавьте комментарии или заметки об аудио, спикерах, контексте и т.д."></textarea>
             </div>
             
             <div class="form-group select-wrapper">
-                <label>Тип модели</label>
-                <select id="job-setting-model-type">
+                <label for="job-setting-model-type">Тип модели</label>
+                    <select id="job-setting-model-type">
                     <option value="whisper">Whisper</option>
                     <option value="ollama">Ollama</option>
                 </select>
             </div>
             
             <div class="form-group select-wrapper" id="job-setting-whisper-wrapper">
-                <label>Модель Whisper</label>
-                <select id="job-setting-whisper-model">
+                <label for="job-setting-whisper-model">Модель Whisper</label>
+                    <select id="job-setting-whisper-model">
                     {% for m in whisper_models %}
                     <option value="{{ m }}" {% if m == 'large-v3-turbo' %}selected{% endif %}>{{ m }}</option>
                     {% endfor %}
@@ -412,8 +412,8 @@
             </div>
             
             <div class="form-group select-wrapper hidden" id="job-setting-ollama-wrapper">
-                <label>Модель Ollama</label>
-                <select id="job-setting-ollama-model">
+                <label for="job-setting-ollama-model">Модель Ollama</label>
+                    <select id="job-setting-ollama-model">
                     {% if ollama_models %}
                     {% for m in ollama_models %}
                     <option value="{{ m }}">{{ m }}</option>
@@ -426,7 +426,7 @@
             
             <div class="form-row">
                 <div class="form-group select-wrapper">
-                    <label>Язык</label>
+                    <label for="job-setting-language">Язык</label>
                     <select id="job-setting-language">
                         <option value="auto">Авто-детект</option>
                         <option value="ru" selected>Русский (ru)</option>
@@ -437,14 +437,14 @@
                     </select>
                 </div>
                 <div class="form-group select-wrapper">
-                    <label>Устройство</label>
+                    <label for="job-setting-device">Устройство</label>
                     <select id="job-setting-device">
                         <option value="cuda" selected>CUDA (GPU)</option>
                         <option value="cpu">CPU</option>
                     </select>
                 </div>
                 <div class="form-group select-wrapper">
-                    <label>Тип вычислений</label>
+                    <label for="job-setting-compute-type">Тип вычислений</label>
                     <select id="job-setting-compute-type">
                         <option value="int8" selected>int8 (быстрее)</option>
                         <option value="float16">float16</option>
@@ -459,8 +459,8 @@
             </div>
 
             <div class="form-group select-wrapper">
-                <label>Шумоподавление (перед распознаванием)</label>
-                <select id="job-setting-noise-reduction">
+                <label for="job-setting-noise-reduction">Шумоподавление (перед распознаванием)</label>
+                    <select id="job-setting-noise-reduction">
                     <option value="off">Выкл</option>
                     <option value="deepfilter">DeepFilterNet (нейросеть, нужен deepfilternet)</option>
                     <option value="spectral">Спектральный NR (из audio_cleanup, без доп. моделей)</option>
@@ -471,8 +471,8 @@
             </div>
             
             <div class="form-group select-wrapper">
-                <label>Движок diarization</label>
-                <select id="job-setting-diarization-engine">
+                <label for="job-setting-diarization-engine">Движок diarization</label>
+                    <select id="job-setting-diarization-engine">
                     <option value="off">Выкл (без разделения по спикерам)</option>
                     <option value="nemotron">NVIDIA Nemotron-3 (авто, до 8 спикеров)</option>
                     <option value="sherpa">sherpa-onnx (ручное число спикеров)</option>
@@ -485,11 +485,11 @@
             
             <div class="form-row">
                 <div class="form-group">
-                    <label>Количество спикеров</label>
+                    <label for="job-setting-num-speakers">Количество спикеров</label>
                     <input type="number" id="job-setting-num-speakers" min="1" step="1" placeholder="Авто">
                 </div>
                 <div class="form-group">
-                    <label>Порог diarization</label>
+                    <label for="job-setting-diarization-threshold">Порог diarization</label>
                     <input type="number" id="job-setting-diarization-threshold" min="0.1" max="2" step="0.05" value="0.5">
                 </div>
             </div>
@@ -525,36 +525,36 @@
             <h3 style="margin-top:0;">Настройки по умолчанию</h3>
             
             <div class="form-group">
-                <label>Название задания (необязательно)</label>
-                <input type="text" id="app-setting-name" placeholder="Имя файла, если не задано">
+                <label for="app-setting-name">Название задания (необязательно)</label>
+                    <input type="text" id="app-setting-name" placeholder="Имя файла, если не задано">
             </div>
             
             <div class="form-group textarea-wrapper">
-                <label>Комментарий для модели</label>
-                <textarea id="app-setting-comments" placeholder="Комментарий по умолчанию"></textarea>
+                <label for="app-setting-comments">Комментарий для модели</label>
+                    <textarea id="app-setting-comments" placeholder="Комментарий по умолчанию"></textarea>
             </div>
             
             <div class="form-group select-wrapper">
-                <label>Тип модели</label>
-                <select id="app-setting-model-type">
+                <label for="app-setting-model-type">Тип модели</label>
+                    <select id="app-setting-model-type">
                     <option value="whisper">Whisper</option>
                     <option value="ollama">Ollama</option>
                 </select>
             </div>
             
             <div class="form-group select-wrapper" id="app-setting-whisper-wrapper">
-                <label>Модель Whisper</label>
-                <select id="app-setting-whisper-model"></select>
+                <label for="app-setting-whisper-model">Модель Whisper</label>
+                    <select id="app-setting-whisper-model"></select>
             </div>
             
             <div class="form-group select-wrapper hidden" id="app-setting-ollama-wrapper">
-                <label>Модель Ollama</label>
-                <select id="app-setting-ollama-model"></select>
+                <label for="app-setting-ollama-model">Модель Ollama</label>
+                    <select id="app-setting-ollama-model"></select>
             </div>
             
             <div class="form-row">
                 <div class="form-group select-wrapper">
-                    <label>Язык</label>
+                    <label for="app-setting-language">Язык</label>
                     <select id="app-setting-language">
                         <option value="auto">Авто-детект</option>
                         <option value="ru">Русский (ru)</option>
@@ -565,14 +565,14 @@
                     </select>
                 </div>
                 <div class="form-group select-wrapper">
-                    <label>Устройство</label>
+                    <label for="app-setting-device">Устройство</label>
                     <select id="app-setting-device">
                         <option value="cuda">CUDA (GPU)</option>
                         <option value="cpu">CPU</option>
                     </select>
                 </div>
                 <div class="form-group select-wrapper">
-                    <label>Тип вычислений</label>
+                    <label for="app-setting-compute-type">Тип вычислений</label>
                     <select id="app-setting-compute-type">
                         <option value="int8" selected>int8 (быстрее)</option>
                         <option value="float16">float16</option>
@@ -587,8 +587,8 @@
             </div>
 
             <div class="form-group select-wrapper">
-                <label>Шумоподавление (перед распознаванием)</label>
-                <select id="app-setting-noise-reduction">
+                <label for="app-setting-noise-reduction">Шумоподавление (перед распознаванием)</label>
+                    <select id="app-setting-noise-reduction">
                     <option value="off">Выкл</option>
                     <option value="deepfilter">DeepFilterNet (нейросеть, нужен deepfilternet)</option>
                     <option value="spectral">Спектральный NR (из audio_cleanup, без доп. моделей)</option>
@@ -599,8 +599,8 @@
             </div>
             
             <div class="form-group select-wrapper">
-                <label>Движок diarization</label>
-                <select id="app-setting-diarization-engine">
+                <label for="app-setting-diarization-engine">Движок diarization</label>
+                    <select id="app-setting-diarization-engine">
                     <option value="off">Выкл (без разделения по спикерам)</option>
                     <option value="nemotron">NVIDIA Nemotron-3 (авто, до 8 спикеров) — рекомендуется</option>
                     <option value="sherpa">sherpa-onnx (ручное число спикеров)</option>
@@ -613,11 +613,11 @@
             
             <div class="form-row">
                 <div class="form-group">
-                    <label>Количество спикеров</label>
+                    <label for="app-setting-num-speakers">Количество спикеров</label>
                     <input type="number" id="app-setting-num-speakers" min="1" step="1" placeholder="Авто">
                 </div>
                 <div class="form-group">
-                    <label>Порог diarization</label>
+                    <label for="app-setting-diarization-threshold">Порог diarization</label>
                     <input type="number" id="app-setting-diarization-threshold" min="0.1" max="2" step="0.05" value="0.5">
                 </div>
             </div>
@@ -626,8 +626,8 @@
             
             <!-- Hugging Face token (secret; saved server-side, never returned) -->
             <div class="form-group">
-                <label>Hugging Face token</label>
-                <input type="password" id="app-setting-hf-token" autocomplete="off" spellcheck="false"
+                <label for="app-setting-hf-token">Hugging Face token</label>
+                    <input type="password" id="app-setting-hf-token" autocomplete="off" spellcheck="false"
                     placeholder="hf_..." value="">
                 <div style="margin-top:6px;font-size:11px;color:#777;">
                     Для `pyannote/speaker-diarization-3.1` и закрытых моделей. Read token; примите условия модели. Не сохраняется в Git.
@@ -674,6 +674,7 @@
         let settingsJobId = null;
         let openDownloadJobId = null;   // survives 3s polling re-renders (QA P2-1)
         let appSettingsCache = {};      // last fetched app-wide defaults
+        let lastJobsSignature = '';     // skip re-render when nothing changed (polling optimization)
         let availableModels = { whisper_models: [], ollama_models: [] };
         let currentJobId = null;
         let isPaused = false;
@@ -970,7 +971,11 @@
             try {
                 const response = await fetch('/api/jobs?limit=500');
                 const data = await response.json();
-                jobs = data.jobs || [];
+                const fresh = data.jobs || [];
+                const signature = fresh.map(j => [j.id, j.status, j.name, j.result_preview || '', j.settings || ''].join('|')).join(';;');
+                jobs = fresh;
+                if (signature === lastJobsSignature) return;   // unchanged: skip DOM re-render churn
+                lastJobsSignature = signature;
                 renderJobs();
             } catch (err) { console.error('loadJobs error:', err); }
         }
@@ -1004,7 +1009,7 @@
                 
                 return `<div class="job-item ${selectedClass}" data-job-id="${id}">
                     <span class="job-num">${idx + 1}</span>
-                    <span class="job-dot ${dotClass(status)}" title="${statusText}" aria-label="${statusText}"></span>
+                    <span class="job-dot ${dotClass(status)}" role="img" title="${statusText}" aria-label="${statusText}"></span>
                     <div class="job-controls">
                         <button class="icon-btn job-pause-start" data-job-id="${id}"
                             title="${paused ? 'Продолжить' : active ? 'Пауза' : 'Старт / перезапуск'}"
