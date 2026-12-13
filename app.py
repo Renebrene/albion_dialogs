@@ -611,6 +611,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "diarization_threshold": 0.5,  # clustering sensitivity (sherpa)
     "noise_reduction": "off",  # "off" | "deepfilter" | "spectral"
     "loudness": False,         # "Громче": loudnorm -16 LUFS / TP -1.5 dB (per-job checkbox)
+    "storage_backend": "local",  # "local" | "albion" (медиахранилище АЛЬБИОН)
+    "albion_base_url": "",       # адрес медиахранилища (albion-files), без завершающего /
 }
 
 
@@ -813,6 +815,45 @@ def clear_hf_token() -> None:
     _write_runtime_secrets(secrets)
 
 
+def get_albion_token() -> str:
+    """Albion media-storage API token (env or saved secret); never exposed."""
+    return (
+        os.environ.get("ALBION_DISK_TOKEN")
+        or str(_read_runtime_secrets().get("ALBION_DISK_TOKEN") or "")
+    ).strip()
+
+
+def get_albion_token_source() -> str:
+    if os.environ.get("ALBION_DISK_TOKEN"):
+        return "ALBION_DISK_TOKEN env"
+    if _read_runtime_secrets().get("ALBION_DISK_TOKEN"):
+        return "saved"
+    return ""
+
+
+def set_albion_token(token: str) -> None:
+    token = (token or "").strip()
+    if not token:
+        raise ValueError("Token is empty")
+    os.environ["ALBION_DISK_TOKEN"] = token
+    secrets = _read_runtime_secrets()
+    secrets["ALBION_DISK_TOKEN"] = token
+    _write_runtime_secrets(secrets)
+
+
+def clear_albion_token() -> None:
+    os.environ.pop("ALBION_DISK_TOKEN", None)
+    secrets = _read_runtime_secrets()
+    secrets.pop("ALBION_DISK_TOKEN", None)
+    _write_runtime_secrets(secrets)
+
+
+def get_albion_base_url() -> str:
+    """Effective Albion base URL: saved setting or ALBION_BASE_URL env."""
+    saved = str(get_app_defaults().get("albion_base_url") or "").strip().rstrip("/")
+    return saved or str(os.environ.get("ALBION_BASE_URL") or "").strip().rstrip("/")
+
+
 def _restore_saved_hf_token_to_env() -> None:
     """Load server-side saved token into process env on startup."""
     if get_hf_token():
@@ -885,6 +926,16 @@ def save_app_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
         if nr is None:
             raise ValueError(f"Invalid noise_reduction: {overrides['noise_reduction']!r} (expected 'off', 'spectral' or 'deepfilter')")
         current["noise_reduction"] = nr
+    if "storage_backend" in overrides:
+        current["storage_backend"] = _validate_choice(
+            "storage_backend", overrides["storage_backend"], {"local", "albion"})
+    if "albion_base_url" in overrides:
+        url = str(overrides["albion_base_url"] or "").strip().rstrip("/")
+        if url and not re.fullmatch(r"https?://[^\s/$.?#][^\s]*", url):
+            raise ValueError(f"Invalid albion_base_url: {url!r} (expected http(s)://host[:port])")
+        current["albion_base_url"] = url
+    if "loudness" in overrides:
+        current["loudness"] = _truthy(overrides["loudness"])
     if "comments" in overrides:
         current["comments"] = overrides["comments"] or ""
     if "name" in overrides:
@@ -1618,6 +1669,18 @@ def index():
         ollama_models=ollama_model_list,
         device_available=device_available,
     )
+
+
+@app.route("/settings")
+def settings_page():
+    """Standalone settings page (defaults, storage/Albion, secrets, interface)."""
+    return render_template("settings.html")
+
+
+@app.route("/transcriptions")
+def transcriptions_page():
+    """Standalone old-transcriptions (archive) page."""
+    return render_template("transcriptions.html")
 
 
 @app.errorhandler(HTTPException)
@@ -3297,6 +3360,79 @@ def list_transcriptions():
     return jsonify({"transcriptions": list_transcription_records(limit=limit)})
 
 
+@app.route("/api/transcriptions/<transcription_id>", methods=["DELETE"])
+def delete_transcription(transcription_id: str):
+    """Delete a transcript archive record (audio/job are not touched)."""
+    with _db_connect() as conn:
+        cur = conn.execute("DELETE FROM transcriptions WHERE id = ?", (transcription_id,))
+        conn.commit()
+        deleted = cur.rowcount
+    if not deleted:
+        abort(404, f"Transcription not found: {transcription_id}")
+    return jsonify({"deleted": True, "id": transcription_id})
+
+
+@app.route("/api/settings/albion-token", methods=["POST"])
+def save_albion_token():
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        payload = {}
+    token = (payload.get("token") or "").strip()
+    if not token:
+        abort(400, "Token is empty")
+    try:
+        set_albion_token(token)
+    except Exception:
+        abort(500, "Could not save token")
+    return jsonify({"albion_token_set": bool(get_albion_token()), "albion_token_source": get_albion_token_source()})
+
+
+@app.route("/api/settings/albion-token/clear", methods=["POST", "DELETE"])
+def clear_albion_token_route():
+    clear_albion_token()
+    return jsonify({"albion_token_set": bool(get_albion_token()), "albion_token_source": get_albion_token_source()})
+
+
+@app.route("/api/settings/albion-token/status", methods=["GET"])
+def albion_token_status():
+    return jsonify({"albion_token_set": bool(get_albion_token()), "albion_token_source": get_albion_token_source()})
+
+
+@app.route("/api/settings/storage/verify", methods=["POST"])
+def verify_albion_storage():
+    """Check Albion media-storage connection via GET /api/v1/integration/verify."""
+    import urllib.error
+    import urllib.request
+
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        payload = {}
+    base = (
+        str(payload.get("albion_base_url") or "").strip().rstrip("/")
+        or get_albion_base_url()
+    )
+    token = get_albion_token()
+    if not base:
+        return jsonify({"ok": False, "error": "Не указан адрес медиахранилища (albion_base_url)"}), 400
+    if not token:
+        return jsonify({"ok": False, "error": "Токен Альбион Диска не задан"}), 400
+    url = base + "/api/v1/integration/verify"
+    req = urllib.request.Request(url, headers={"X-API-Key": token}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        return jsonify({"ok": True, "base_url": base, **(data if isinstance(data, dict) else {})})
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8", "replace") or "{}")
+        except Exception:
+            detail = {}
+        msg = detail.get("error") if isinstance(detail, dict) else None
+        return jsonify({"ok": False, "error": msg or f"Хранилище ответило HTTP {e.code}", "status": e.code}), 502
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"Не удалось подключиться: {e}"}), 502
+
+
 @app.route("/api/settings", methods=["GET"])
 def read_app_settings():
     """Return app-wide default transcription settings + secret status (not token value)."""
@@ -3305,6 +3441,9 @@ def read_app_settings():
         "defaults": DEFAULT_SETTINGS,
         "hf_token_set": bool(get_hf_token()),
         "hf_token_source": get_hf_token_source(),   # label only; never token value
+        "albion_token_set": bool(get_albion_token()),
+        "albion_token_source": get_albion_token_source(),
+        "albion_base_url": get_albion_base_url(),
     })
 
 

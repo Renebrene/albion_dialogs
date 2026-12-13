@@ -42,7 +42,7 @@
             flex: 0 0 auto;
             display: flex;
             align-items: center;
-            justify-content: space-between;
+            justify-content: flex-end;
             gap: 25px;
             padding: 14px 25px;
             background: white;
@@ -313,17 +313,48 @@
         .job-toggles { display: flex; gap: 8px; align-items: center; }
         .job-toggle { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; white-space: nowrap; cursor: pointer; }
         .job-toggle input { margin: 0; cursor: pointer; }
+
+        /* Split layout (лента слева + расшифровка справа), переключается в Настройках */
+        #left-column { display: contents; }
+        body.layout-split .app-header { display: none; }
+        body.layout-split .app-main {
+            grid-template-rows: minmax(0, 1fr);
+            grid-template-columns: 480px minmax(0, 1fr);
+            grid-template-areas: "left preview";
+        }
+        body.layout-split #left-column {
+            grid-area: left;
+            display: flex; flex-direction: column; gap: 14px;
+            min-height: 0; overflow: hidden;
+        }
+        body.layout-split #preview-section { grid-area: preview; min-height: 0; }
+        body.layout-split #jobs-section { flex: 1 1 auto; min-height: 0; }
+        body.layout-split .job-item {
+            display: grid;
+            grid-template-columns: 28px 12px minmax(0, 1fr) auto auto auto;
+            grid-template-areas:
+                "num dot name date size dur"
+                "ctl ctl tog tog dl chk";
+            column-gap: 8px; row-gap: 6px;
+        }
+        body.layout-split .job-num { grid-area: num; }
+        body.layout-split .job-dot { grid-area: dot; }
+        body.layout-split .job-name { grid-area: name; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        body.layout-split .job-date { grid-area: date; display: block; }
+        body.layout-split .job-size { grid-area: size; display: block; }
+        body.layout-split .job-duration { grid-area: dur; }
+        body.layout-split .job-controls { grid-area: ctl; display: flex; gap: 4px; }
+        body.layout-split .job-toggles { grid-area: tog; }
+        body.layout-split .job-item > a.icon-btn { grid-area: dl; }
+        body.layout-split .job-checkbox-cell { grid-area: chk; }
+        .info-row { margin: 4px 0; font-size: 13px; }
+        .info-row .label { color: #888; }
     </style>
 </head>
 <body>
     <div class="app-shell">
         <!-- ============ I. Header ============ -->
         <header class="app-header">
-            <div class="header-left">
-                <h1>АЛЬБИОН: Расшифровка диалогов</h1>
-                <p>Распознавание речи с помощью нейросетей</p>
-            </div>
-            
             <div class="header-right">
                 <div class="upload-panel" id="file-wrapper">
                     <input type="file" id="file-input" accept="audio/*,video/*" multiple>
@@ -336,6 +367,7 @@
         </header>
 
         <main class="app-main">
+            <div id="left-column"></div>
             <!-- ============ II. Jobs list ============ -->
             <section class="jobs-module" id="jobs-section">
                 <div class="module-toolbar">
@@ -368,9 +400,7 @@
 
         <!-- ============ IV. Sticky footer ============ -->
         <footer class="app-footer sticky-footer" id="app-footer">
-            <span class="footer-item"><span class="label">Модель:</span> <span id="footer-model">large-v3-turbo</span></span>
-            <span class="footer-item"><span class="label">Загрузка системы:</span> <span id="footer-load">CPU 0% · RAM 0% · GPU —</span></span>
-            <span class="footer-item"><span class="label">Статус работы:</span> <span id="footer-status">готов к работе</span></span>
+            <button class="btn-small btn-secondary" id="info-open" type="button" title="АЛЬБИОН: Расшифровка диалогов — информация о системе и настройках по умолчанию">О программе</button>
             <span class="footer-spacer"></span>
             <div class="footer-actions">
                 <button class="btn-small btn-secondary" id="old-transcriptions" type="button">Старые расшифровки</button>
@@ -503,151 +533,20 @@
         </div>
     </div>
 
-    <!-- Old transcriptions archive (all, incl. deleted original files) -->
-    <div id="old-transcriptions-modal" class="modal hidden">
-        <div class="modal-backdrop"></div>
-        <div class="modal-content" style="max-width:760px;">
-            <h3 style="margin-top:0;">Старые расшифровки</h3>
-            <p style="font-size:12px;color:#666;margin-top:0;">Все расшифровки, включая задания с удалёнными файлами.</p>
-            <div style="display:flex;justify-content:flex-end;margin-bottom:10px;">
-                <button class="btn btn-secondary btn-small" id="old-transcriptions-refresh" type="button">Обновить</button>
-            </div>
-            <div id="old-transcriptions-list" style="max-height:60vh;overflow-y:auto;"></div>
-            <div style="display:flex;justify-content:flex-end;margin-top:15px;">
-                <button class="btn btn-secondary" id="old-transcriptions-close" type="button">Закрыть</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- App-wide default settings -->
-    <div id="app-settings-modal" class="modal hidden">
+    <!-- About / system info popup (footer button) -->
+    <div id="info-modal" class="modal hidden">
         <div class="modal-backdrop"></div>
         <div class="modal-content" style="max-width:560px;">
-            <h3 style="margin-top:0;">Настройки по умолчанию</h3>
-            
-            <div class="form-group">
-                <label for="app-setting-name">Название задания (необязательно)</label>
-                    <input type="text" id="app-setting-name" placeholder="Имя файла, если не задано">
-            </div>
-            
-            <div class="form-group textarea-wrapper">
-                <label for="app-setting-comments">Комментарий для модели</label>
-                    <textarea id="app-setting-comments" placeholder="Комментарий по умолчанию"></textarea>
-            </div>
-            
-            <div class="form-group select-wrapper">
-                <label for="app-setting-model-type">Тип модели</label>
-                    <select id="app-setting-model-type">
-                    <option value="whisper">Whisper</option>
-                    <option value="ollama">Ollama</option>
-                </select>
-            </div>
-            
-            <div class="form-group select-wrapper" id="app-setting-whisper-wrapper">
-                <label for="app-setting-whisper-model">Модель Whisper</label>
-                    <select id="app-setting-whisper-model"></select>
-            </div>
-            
-            <div class="form-group select-wrapper hidden" id="app-setting-ollama-wrapper">
-                <label for="app-setting-ollama-model">Модель Ollama</label>
-                    <select id="app-setting-ollama-model"></select>
-            </div>
-            
-            <div class="form-row">
-                <div class="form-group select-wrapper">
-                    <label for="app-setting-language">Язык</label>
-                    <select id="app-setting-language">
-                        <option value="auto">Авто-детект</option>
-                        <option value="ru">Русский (ru)</option>
-                        <option value="en">English (en)</option>
-                        <option value="es">Испанский (es)</option>
-                        <option value="de">Немецкий (de)</option>
-                        <option value="fr">Французский (fr)</option>
-                    </select>
-                </div>
-                <div class="form-group select-wrapper">
-                    <label for="app-setting-device">Устройство</label>
-                    <select id="app-setting-device">
-                        <option value="cuda">CUDA (GPU)</option>
-                        <option value="cpu">CPU</option>
-                    </select>
-                </div>
-                <div class="form-group select-wrapper">
-                    <label for="app-setting-compute-type">Тип вычислений</label>
-                    <select id="app-setting-compute-type">
-                        <option value="int8" selected>int8 (быстрее)</option>
-                        <option value="float16">float16</option>
-                        <option value="float32">float32 (точнее)</option>
-                    </select>
-                </div>
-            </div>
-            
-            <div class="form-group checkbox-wrapper">
-                <input type="checkbox" id="app-setting-vad" checked>
-                <label for="app-setting-vad">VAD (фильтр шума/пауз)</label>
-            </div>
-
-            <div class="form-group select-wrapper">
-                <label for="app-setting-noise-reduction">Шумоподавление (перед распознаванием)</label>
-                    <select id="app-setting-noise-reduction">
-                    <option value="off">Выкл</option>
-                    <option value="deepfilter">DeepFilterNet (нейросеть, нужен deepfilternet)</option>
-                    <option value="spectral">Спектральный NR (из audio_cleanup, без доп. моделей)</option>
-                </select>
-                <p style="font-size:12px;color:#666;margin:6px 0 0;">
-                    Применяется к копии аудио перед ASR и диаризацией. Для чистых записей оставьте «Выкл».
-                </p>
-            </div>
-            
-            <div class="form-group select-wrapper">
-                <label for="app-setting-diarization-engine">Движок diarization</label>
-                    <select id="app-setting-diarization-engine">
-                    <option value="off">Выкл (без разделения по спикерам)</option>
-                    <option value="nemotron">NVIDIA Nemotron-3 (авто, до 8 спикеров) — рекомендуется</option>
-                    <option value="sherpa">sherpa-onnx (ручное число спикеров)</option>
-                    <option value="pyannote">pyannote 3.1 (нужен HF-токен)</option>
-                </select>
-                <p id="app-setting-nemotron-hint" style="font-size:12px;color:#666;margin:6px 0 0;">
-                    Nemotron сам определяет число спикеров: поля «Количество спикеров» и «Порог» для него не используются.
-                </p>
-            </div>
-            
-            <div class="form-row">
-                <div class="form-group">
-                    <label for="app-setting-num-speakers">Количество спикеров</label>
-                    <input type="number" id="app-setting-num-speakers" min="1" step="1" placeholder="Авто">
-                </div>
-                <div class="form-group">
-                    <label for="app-setting-diarization-threshold">Порог diarization</label>
-                    <input type="number" id="app-setting-diarization-threshold" min="0.1" max="2" step="0.05" value="0.5">
-                </div>
-            </div>
-            
-            <hr style="border:none;border-top:1px solid #eee;margin:18px 0;">
-            
-            <!-- Hugging Face token (secret; saved server-side, never returned) -->
-            <div class="form-group">
-                <label for="app-setting-hf-token">Hugging Face token</label>
-                    <input type="password" id="app-setting-hf-token" autocomplete="off" spellcheck="false"
-                    placeholder="hf_..." value="">
-                <div style="margin-top:6px;font-size:11px;color:#777;">
-                    Для `pyannote/speaker-diarization-3.1` и закрытых моделей. Read token; примите условия модели. Не сохраняется в Git.
-                </div>
-            </div>
-            <div style="display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap;">
-                <!-- Separate token action button -->
-                <button class="btn btn-secondary btn-small" id="app-setting-hf-token-save" type="button">
-                    Сохранить HF token
-                </button>
-                <button class="btn btn-secondary btn-small" id="app-setting-hf-token-clear" type="button">
-                    Удалить token
-                </button>
-                <span id="app-setting-hf-token-status" style="font-size:11px;color:#666;"></span>
-            </div>
-            
-            <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:20px;flex-wrap:wrap;">
-                <button class="btn btn-secondary" id="app-setting-cancel" type="button">Отмена</button>
-                <button class="btn btn-primary" id="app-setting-save" type="button">Сохранить по умолчанию</button>
+            <h3 style="margin-top:0;">АЛЬБИОН: Расшифровка диалогов</h3>
+            <p style="color:#666;margin-top:0;">Распознавание речи с помощью нейросетей</p>
+            <div class="info-row"><span class="label">Модель:</span> <span id="footer-model">large-v3-turbo</span></div>
+            <div class="info-row"><span class="label">Загрузка системы:</span> <span id="footer-load">CPU 0% · RAM 0% · GPU —</span></div>
+            <div class="info-row"><span class="label">Статус работы:</span> <span id="footer-status">готов к работе</span></div>
+            <hr style="border:none;border-top:1px solid #eee;margin:14px 0;">
+            <h4 style="margin:0 0 8px;">Настройки по умолчанию</h4>
+            <div id="info-defaults" style="font-size:13px;line-height:1.55;">Загрузка…</div>
+            <div style="display:flex;justify-content:flex-end;margin-top:16px;">
+                <button class="btn btn-secondary" id="info-close" type="button">Закрыть</button>
             </div>
         </div>
     </div>
@@ -1552,12 +1451,12 @@
         document.getElementById('job-setting-diarization-engine')?.addEventListener('change', () => updateDiarizationFieldState('job-setting'));
         
         // Footer buttons
-        document.getElementById('old-transcriptions')?.addEventListener('click', openOldTranscriptions);
+        document.getElementById('old-transcriptions')?.addEventListener('click', () => { window.location.href = '/transcriptions'; });
         document.getElementById('old-transcriptions-close')?.addEventListener('click', () => document.getElementById('old-transcriptions-modal')?.classList.add('hidden'));
         document.getElementById('old-transcriptions-refresh')?.addEventListener('click', renderOldTranscriptions);
         document.querySelector('#old-transcriptions-modal .modal-backdrop')?.addEventListener('click', () => document.getElementById('old-transcriptions-modal')?.classList.add('hidden'));
         
-        document.getElementById('app-settings')?.addEventListener('click', openAppSettings);
+        document.getElementById('app-settings')?.addEventListener('click', () => { window.location.href = '/settings'; });
         document.getElementById('app-setting-cancel')?.addEventListener('click', closeAppSettings);
         document.getElementById('app-setting-save')?.addEventListener('click', saveAppSettings);
         document.getElementById('app-setting-hf-token-save')?.addEventListener('click', saveHfToken);   // separate token button
@@ -1567,6 +1466,33 @@
         document.querySelector('#app-settings-modal .modal-backdrop')?.addEventListener('click', closeAppSettings);
         document.querySelector('#job-settings-modal .modal-backdrop')?.addEventListener('click', closeJobSettings);
         document.getElementById('preview-job-settings')?.addEventListener('click', () => { if (selectedJobId) openJobSettings(selectedJobId); });
+
+        async function openInfoModal() {
+            document.getElementById('info-modal')?.classList.remove('hidden');
+            const el = document.getElementById('info-defaults');
+            if (!el) return;
+            el.textContent = 'Загрузка…';
+            try {
+                const [sr, hr] = await Promise.all([fetch('/api/settings'), fetch('/api/health')]);
+                const sd = await sr.json(); const s = sd.settings || {};
+                const h = await hr.json().catch(() => ({}));
+                const row = (k, v) => `<div><span style="color:#888">${k}:</span> ${escapeHtml(String(v ?? '—'))}</div>`;
+                el.innerHTML =
+                    row('Модель', s.model) +
+                    row('Язык', s.language) +
+                    row('Устройство / вычисления', (s.device || '') + ' / ' + (s.compute_type || '')) +
+                    row('VAD', s.vad_filter ? 'вкл' : 'выкл') +
+                    row('Диаризация', s.diarization_engine) +
+                    row('Шумоподавление', s.noise_reduction) +
+                    row('Громче (по умолчанию)', s.loudness ? 'вкл' : 'выкл') +
+                    row('Хранилище', s.storage_backend) +
+                    row('CUDA доступна', h.cuda_available ? 'да' : 'нет') +
+                    row('faster-whisper', h.faster_whisper_version || '—');
+            } catch (e) { el.textContent = 'Не удалось получить настройки: ' + e.message; }
+        }
+        document.getElementById('info-open')?.addEventListener('click', openInfoModal);
+        document.getElementById('info-close')?.addEventListener('click', () => document.getElementById('info-modal')?.classList.add('hidden'));
+        document.querySelector('#info-modal .modal-backdrop')?.addEventListener('click', () => document.getElementById('info-modal')?.classList.add('hidden'));
 
         async function exportPreview(format) {
             const text = resultText ? (resultText.value || '') : '';
@@ -1626,6 +1552,7 @@
                 closeJobSettings();
                 document.getElementById('app-settings-modal')?.classList.add('hidden');
                 document.getElementById('old-transcriptions-modal')?.classList.add('hidden');
+                document.getElementById('info-modal')?.classList.add('hidden');
             }
             if (e.key === 'Tab') trapModalFocus(e);
         });
@@ -1650,8 +1577,35 @@
             } catch (_) {}
         }
 
+        // ---------- Layout (normal / split, переключается в Настройках) ----------
+        function applyLayout(mode) {
+            const isSplit = mode === 'split';
+            document.body.classList.toggle('layout-split', isSplit);
+            const wrap = document.getElementById('file-wrapper');
+            const status = document.getElementById('status-msg');
+            const leftCol = document.getElementById('left-column');
+            const headerRight = document.querySelector('.header-right');
+            const jobsSection = document.getElementById('jobs-section');
+            const previewSection = document.getElementById('preview-section');
+            if (!wrap || !leftCol) return;
+            if (isSplit) {
+                leftCol.appendChild(wrap);
+                if (status) leftCol.appendChild(status);
+                if (jobsSection) leftCol.appendChild(jobsSection);
+            } else {
+                if (headerRight) {
+                    headerRight.appendChild(wrap);
+                    if (status) headerRight.appendChild(status);
+                }
+                if (jobsSection && previewSection && previewSection.parentNode === document.querySelector('.app-main')) {
+                    document.querySelector('.app-main').insertBefore(jobsSection, previewSection);
+                }
+            }
+        }
+
         // ---------- Init + polling ----------
         async function init() {
+            applyLayout(localStorage.getItem('albion-layout') || 'normal');
             await loadModels();
             await loadJobs();
             await loadSystem();

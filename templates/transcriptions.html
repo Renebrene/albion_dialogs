@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Старые расшифровки — АЛЬБИОН: Расшифровка диалогов</title>
+<style>
+  :root { --accent:#2563eb; --muted:#64748b; --bg:#f4f6f9; --border:#dbe2ea; --danger:#dc2626; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:#1e293b; }
+  .wrap { max-width:900px; margin:0 auto; padding:24px 18px 60px; }
+  .topbar { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:16px; flex-wrap:wrap; }
+  h1 { font-size:22px; margin:0; }
+  .back { color:var(--accent); text-decoration:none; font-size:14px; }
+  .back:hover { text-decoration:underline; }
+  .toolbar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:14px; }
+  .toolbar input[type=search] { flex:1 1 240px; padding:8px 10px; border:1px solid var(--border); border-radius:6px; font-size:14px; }
+  .btn { border:none; border-radius:6px; padding:7px 14px; font-size:13px; cursor:pointer; background:var(--accent); color:#fff; }
+  .btn.secondary { background:var(--muted); }
+  .btn.danger { background:var(--danger); }
+  .btn:disabled { opacity:.5; cursor:not-allowed; }
+  .item { background:#fff; border:1px solid var(--border); border-radius:10px; padding:14px 16px; margin-bottom:10px; }
+  .item-head { display:flex; justify-content:space-between; gap:10px; align-items:flex-start; flex-wrap:wrap; }
+  .item-name { font-weight:600; word-break:break-word; }
+  .item-meta { color:var(--muted); font-size:12px; margin-top:3px; }
+  .item-actions { display:flex; gap:8px; flex-wrap:wrap; }
+  .item-preview { color:#475569; font-size:13px; margin-top:8px; white-space:pre-wrap; word-break:break-word; }
+  #current-wrap { display:none; margin-top:18px; }
+  #current-text { background:#fff; border:1px solid var(--border); border-radius:10px; padding:16px; white-space:pre-wrap; word-break:break-word; font-size:14px; line-height:1.55; max-height:60vh; overflow:auto; }
+  .empty { color:var(--muted); font-size:14px; padding:20px 4px; }
+  #status { font-size:13px; margin-bottom:10px; min-height:18px; }
+  .ok { color:#16a34a; } .err { color:var(--danger); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <h1>Старые расшифровки</h1>
+    <a class="back" href="/">← К заданиям</a>
+  </div>
+  <div id="status"></div>
+  <div class="toolbar">
+    <input type="search" id="tr-search" placeholder="Поиск по имени файла…">
+    <button class="btn secondary" id="tr-refresh" type="button">Обновить</button>
+  </div>
+  <div id="tr-list"><div class="empty">Загрузка…</div></div>
+
+  <div id="current-wrap">
+    <h2 id="current-title" style="font-size:16px; margin:0 0 10px;"></h2>
+    <pre id="current-text"></pre>
+    <div class="toolbar" style="margin-top:12px;">
+      <button class="btn" id="tr-download" type="button">Скачать TXT</button>
+      <button class="btn danger" id="tr-delete" type="button">Удалить расшифровку</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  let items = [];
+  let current = null;
+  function esc(s){ const d=document.createElement('div'); d.textContent=String(s??''); return d.innerHTML; }
+  function setStatus(t, ok){ const el=$('status'); el.textContent=t||''; el.className=t?(ok?'ok':'err'):''; }
+  function fmtDate(ts){ return ts ? new Date(Number(ts)*1000).toLocaleString('ru-RU') : ''; }
+  function statusLabel(st){ return ({completed:'готово',stopped:'остановлено',failed:'ошибка',running:'в процессе',paused:'пауза'}[st]||st||''); }
+
+  function renderList() {
+    const q = ($('tr-search').value || '').trim().toLowerCase();
+    const list = $('tr-list');
+    const filtered = items.filter(t => !q || ((t.name||'') + ' ' + (t.filename||'')).toLowerCase().includes(q));
+    if (!filtered.length) { list.innerHTML = '<div class="empty">Нет сохранённых расшифровок</div>'; return; }
+    list.innerHTML = filtered.map(t => `
+      <div class="item">
+        <div class="item-head">
+          <div>
+            <div class="item-name">${esc(t.name || t.filename || 'без имени')}</div>
+            <div class="item-meta">${esc(fmtDate(t.created_at))} · ${esc(statusLabel(t.status))}${t.model ? ' · ' + esc(t.model) : ''}${t.file_deleted ? ' · файл удалён' : ''}${t.source_deleted ? ' · задание удалено' : ''} · ${((t.result||'').length).toLocaleString('ru-RU')} символов</div>
+          </div>
+          <div class="item-actions">
+            <button class="btn" data-open="${esc(t.id)}" type="button">Открыть</button>
+          </div>
+        </div>
+        ${t.result ? `<div class="item-preview">${esc(t.result.substring(0,300))}${t.result.length>300?'…':''}</div>` : ''}
+      </div>`).join('');
+    list.querySelectorAll('[data-open]').forEach(btn => btn.addEventListener('click', () => openItem(btn.dataset.open)));
+  }
+
+  function openItem(id) {
+    current = items.find(t => t.id === id) || null;
+    if (!current) return;
+    $('current-title').textContent = current.name || current.filename || 'Расшифровка';
+    $('current-text').textContent = current.result || '(пустая расшифровка)';
+    $('current-wrap').style.display = 'block';
+    $('current-wrap').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  async function load() {
+    $('tr-list').innerHTML = '<div class="empty">Загрузка…</div>';
+    try {
+      const r = await fetch('/api/transcriptions?limit=1000');
+      const d = await r.json();
+      items = d.transcriptions || [];
+      renderList();
+    } catch (e) { $('tr-list').innerHTML = `<div class="empty err">${esc(e.message)}</div>`; }
+  }
+
+  async function downloadCurrent() {
+    if (!current) return;
+    try {
+      const r = await fetch('/api/export', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ text: current.result || '', format: 'txt' }) });
+      if (!r.ok) throw new Error('Ошибка экспорта');
+      const blob = await r.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = ((current.name || current.filename || 'transcription').replace(/\.[^.]+$/, '')) + '.txt';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    } catch (e) { setStatus('Ошибка скачивания: ' + e.message, false); }
+  }
+
+  async function deleteCurrent() {
+    if (!current) return;
+    if (!confirm('Удалить эту расшифровку безвозвратно?')) return;
+    try {
+      const r = await fetch('/api/transcriptions/' + encodeURIComponent(current.id), { method: 'DELETE' });
+      if (!r.ok) throw new Error('Ошибка удаления (HTTP ' + r.status + ')');
+      setStatus('Расшифровка удалена', true);
+      current = null;
+      $('current-wrap').style.display = 'none';
+      await load();
+    } catch (e) { setStatus('Ошибка удаления: ' + e.message, false); }
+  }
+
+  $('tr-refresh').addEventListener('click', load);
+  $('tr-search').addEventListener('input', renderList);
+  $('tr-download').addEventListener('click', downloadCurrent);
+  $('tr-delete').addEventListener('click', deleteCurrent);
+  load();
+</script>
+</body>
+</html>

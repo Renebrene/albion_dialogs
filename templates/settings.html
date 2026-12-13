@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Настройки — АЛЬБИОН: Расшифровка диалогов</title>
+<style>
+  :root { --accent:#2563eb; --muted:#64748b; --bg:#f4f6f9; --border:#dbe2ea; --danger:#dc2626; --success:#16a34a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:#1e293b; }
+  .wrap { max-width:860px; margin:0 auto; padding:24px 18px 60px; }
+  .topbar { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:18px; flex-wrap:wrap; }
+  h1 { font-size:22px; margin:0; }
+  .back { color:var(--accent); text-decoration:none; font-size:14px; }
+  .back:hover { text-decoration:underline; }
+  section.card { background:#fff; border:1px solid var(--border); border-radius:10px; padding:18px 20px; margin-bottom:16px; }
+  section.card h2 { font-size:16px; margin:0 0 4px; }
+  .card .desc { color:var(--muted); font-size:13px; margin:0 0 14px; line-height:1.45; }
+  .field { margin-bottom:14px; }
+  .field label { display:block; font-weight:600; font-size:13px; margin-bottom:5px; }
+  .field .hint { color:var(--muted); font-size:12px; margin-top:4px; line-height:1.4; }
+  .field input[type=text], .field input[type=password], .field input[type=number], .field select, .field textarea {
+    width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:6px; font-size:14px; background:#fff;
+  }
+  .field textarea { min-height:64px; resize:vertical; }
+  .row2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width:640px){ .row2{ grid-template-columns:1fr; } }
+  .check { display:flex; gap:8px; align-items:flex-start; }
+  .check input { margin-top:3px; }
+  .check .hint { margin-top:0; }
+  .btn { border:none; border-radius:6px; padding:8px 16px; font-size:14px; cursor:pointer; background:var(--accent); color:#fff; }
+  .btn:hover { filter:brightness(1.07); }
+  .btn.secondary { background:var(--muted); }
+  .btn.danger { background:var(--danger); }
+  .btn:disabled { opacity:.5; cursor:not-allowed; }
+  .btn-small { padding:5px 11px; font-size:13px; }
+  .actions { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:6px; }
+  #save-status { font-size:13px; }
+  .ok { color:var(--success); } .err { color:var(--danger); }
+  .verify-box { background:#f8fafc; border:1px solid var(--border); border-radius:8px; padding:12px 14px; font-size:13px; white-space:pre-wrap; word-break:break-word; margin-top:12px; display:none; }
+  .token-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .token-row input { flex:1 1 320px; }
+  .status-note { font-size:12px; color:var(--muted); }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <h1>Настройки</h1>
+    <a class="back" href="/">← К заданиям</a>
+  </div>
+  <div id="save-status" style="margin-bottom:14px;"></div>
+
+  <section class="card">
+    <h2>Интерфейс</h2>
+    <p class="desc">Раскладка главной страницы. Выбор применяется сразу и запоминается в браузере.</p>
+    <div class="field">
+      <label for="set-layout">Вариант интерфейса</label>
+      <select id="set-layout">
+        <option value="normal">Обычная — задания сверху, расшифровка снизу</option>
+        <option value="split">Две панели — загрузка и задания слева, расшифровка справа</option>
+      </select>
+      <div class="hint">В двухпанельном варианте задания занимают две строки: в первой — имя и длительность, во второй — кнопки и чекбоксы.</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Распознавание речи</h2>
+    <p class="desc">Модель и параметры по умолчанию для новых заданий. В настройках отдельного задания значения можно переопределить.</p>
+    <div class="field">
+      <label for="set-name">Название задания по умолчанию</label>
+      <input type="text" id="set-name" placeholder="Если не задано — имя файла">
+    </div>
+    <div class="field">
+      <label for="set-comments">Комментарий для модели по умолчанию</label>
+      <textarea id="set-comments" placeholder="Подсказка модели: контекст, спикеры, термины…"></textarea>
+    </div>
+    <div class="field">
+      <label for="set-model-type">Тип модели</label>
+      <select id="set-model-type">
+        <option value="whisper">Whisper (локальное распознавание)</option>
+        <option value="ollama">Ollama (мультимодальная модель)</option>
+      </select>
+    </div>
+    <div class="field" id="set-whisper-wrap">
+      <label for="set-whisper-model">Модель Whisper</label>
+      <select id="set-whisper-model"></select>
+      <div class="hint">large-v3-turbo — лучший баланс скорости и качества для длинных русских диалогов на GPU.</div>
+    </div>
+    <div class="field hidden" id="set-ollama-wrap">
+      <label for="set-ollama-model">Модель Ollama</label>
+      <select id="set-ollama-model"></select>
+    </div>
+    <div class="row2">
+      <div class="field">
+        <label for="set-language">Язык</label>
+        <select id="set-language">
+          <option value="auto">Авто-детект</option>
+          <option value="ru">Русский (ru)</option>
+          <option value="en">English (en)</option>
+          <option value="es">Español (es)</option>
+          <option value="de">Deutsch (de)</option>
+          <option value="fr">Français (fr)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="set-device">Устройство</label>
+        <select id="set-device">
+          <option value="cuda">CUDA (GPU)</option>
+          <option value="cpu">CPU</option>
+        </select>
+      </div>
+    </div>
+    <div class="row2">
+      <div class="field">
+        <label for="set-compute">Тип вычислений</label>
+        <select id="set-compute">
+          <option value="int8">int8 (быстрее, меньше памяти)</option>
+          <option value="float16">float16</option>
+          <option value="float32">float32 (точнее, больше памяти)</option>
+        </select>
+      </div>
+      <div class="field check" style="padding-top:26px;">
+        <input type="checkbox" id="set-vad" checked>
+        <div>
+          <label for="set-vad">VAD — фильтр пауз и шума</label>
+          <div class="hint">Отсекает тишину и участки без речи перед распознаванием.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Улучшение аудио («Улучшить»)</h2>
+    <p class="desc">Механизм шумоподавления, который включается чекбоксом «Улучшить» в строке задания. Чистые записи лучше оставлять без улучшения.</p>
+    <div class="field">
+      <label for="set-noise">Шумоподавление по умолчанию</label>
+      <select id="set-noise">
+        <option value="off">Выкл</option>
+        <option value="spectral">Спектральный NR (без нейросети, из audio_cleanup)</option>
+        <option value="deepfilter">DeepFilterNet (нейросеть, нужен установленный deepfilternet)</option>
+      </select>
+    </div>
+    <div class="field check">
+      <input type="checkbox" id="set-loudness">
+      <div>
+        <label for="set-loudness">Громче — нормализация громкости по умолчанию</label>
+        <div class="hint">При включённом чекбоксе «Громче» в задании: компрессия и нормализация до −16 LUFS, пик не выше −1.5 дБ.</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Диалоги / диаризация («Диалоги»)</h2>
+    <p class="desc">Механизм разделения по спикерам, который включается чекбоксом «Диалоги» в строке задания.</p>
+    <div class="field">
+      <label for="set-diarization-engine">Движок диаризации по умолчанию</label>
+      <select id="set-diarization-engine">
+        <option value="off">Выкл (без разделения по спикерам)</option>
+        <option value="nemotron">NVIDIA Nemotron-3 (авто, до 8 спикеров) — рекомендуется</option>
+        <option value="sherpa">sherpa-onnx (ручное число спикеров)</option>
+        <option value="pyannote">pyannote 3.1 (нужен HF-токен)</option>
+      </select>
+    </div>
+    <div class="row2">
+      <div class="field">
+        <label for="set-num-speakers">Количество спикеров</label>
+        <input type="number" id="set-num-speakers" min="1" max="32" step="1" placeholder="Авто">
+        <div class="hint">Пусто — автоопределение. Для Nemotron не используется: он сам определяет спикеров.</div>
+      </div>
+      <div class="field">
+        <label for="set-threshold">Порог кластеризации (sherpa)</label>
+        <input type="number" id="set-threshold" min="0.1" max="2" step="0.05" value="0.5">
+        <div class="hint">0.1–2.0. Выше — меньше спикеров, ниже — больше.</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Хранение файлов и медиахранилище «Альбион Диск»</h2>
+    <p class="desc">Где хранить загруженные и обработанные аудиофайлы. Сейчас работает локальный диск проекта; «Альбион Диск» (albion-files) подключается по интеграционному API v1: токен с правами upload/download/delete, привязанный к отдельной папке хранилища.</p>
+    <div class="field">
+      <label for="set-storage-backend">Хранилище файлов</label>
+      <select id="set-storage-backend">
+        <option value="local">Локальный диск проекта (data/)</option>
+        <option value="albion">Медиахранилище «Альбион Диск» (albion-files)</option>
+      </select>
+      <div class="hint">Обработка всегда идёт локально; на «Альбион» файлы выгружаются в фоне и оттуда же удаляются по истечении срока хранения.</div>
+    </div>
+    <div class="field">
+      <label for="set-albion-url">Адрес Альбион Диска</label>
+      <input type="text" id="set-albion-url" placeholder="https://albion-rostov.cloudpub.ru или http://localhost:5000" spellcheck="false">
+      <div class="hint">Базовый адрес сервиса albion-files (протокол http/https, без завершающего слэша).</div>
+    </div>
+    <div class="field">
+      <label for="set-albion-token">Токен Альбион Диска (API-ключ)</label>
+      <div class="token-row">
+        <input type="password" id="set-albion-token" placeholder="alb_…" autocomplete="off" spellcheck="false">
+        <button class="btn secondary btn-small" id="albion-token-save" type="button">Сохранить токен</button>
+        <button class="btn danger btn-small" id="albion-token-clear" type="button">Удалить токен</button>
+      </div>
+      <div class="hint">Токен создаётся в админке Альбион Диска (/settings/tokens): права upload, download, delete и привязка к папке этого приложения. Сохраняется только на сервере (data/secrets.json), в интерфейс не возвращается.</div>
+      <div class="status-note" id="albion-token-status">Токен не задан</div>
+    </div>
+    <div class="actions">
+      <button class="btn secondary btn-small" id="albion-verify-btn" type="button">Проверить подключение</button>
+    </div>
+    <div class="verify-box" id="albion-verify-result"></div>
+  </section>
+
+  <section class="card">
+    <h2>Hugging Face token</h2>
+    <p class="desc">Нужен только для pyannote-диаризации (gated-модели Hugging Face). Хранится на сервере, никогда не отображается.</p>
+    <div class="field">
+      <label for="set-hf-token">HF token</label>
+      <div class="token-row">
+        <input type="password" id="set-hf-token" placeholder="hf_…" autocomplete="off" spellcheck="false">
+        <button class="btn secondary btn-small" id="hf-token-save" type="button">Сохранить токен</button>
+        <button class="btn danger btn-small" id="hf-token-clear" type="button">Удалить токен</button>
+      </div>
+      <div class="status-note" id="hf-token-status">Токен не задан</div>
+    </div>
+  </section>
+
+  <div class="actions" style="margin-top:20px;">
+    <button class="btn" id="settings-save" type="button">Сохранить настройки</button>
+    <a class="back" href="/">Отмена</a>
+  </div>
+</div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  function setStatus(text, ok) {
+    const el = $('save-status');
+    el.textContent = text || '';
+    el.className = text ? (ok ? 'ok' : 'err') : '';
+  }
+  function fillSelect(sel, options, current) {
+    sel.innerHTML = (options || []).map(v => `<option value="${v}">${v}</option>`).join('');
+    if (current && [...sel.options].some(o => o.value === current)) sel.value = current;
+  }
+  function updateDiarizationState() {
+    const eng = $('set-diarization-engine').value;
+    const noParams = eng === 'nemotron' || eng === 'off';
+    $('set-num-speakers').disabled = noParams;
+    $('set-threshold').disabled = noParams;
+  }
+  function updateModelTypeVisibility() {
+    const t = $('set-model-type').value;
+    $('set-whisper-wrap').classList.toggle('hidden', t !== 'whisper');
+    $('set-ollama-wrap').classList.toggle('hidden', t !== 'ollama');
+  }
+  async function loadAll() {
+    try {
+      const [sr, mr] = await Promise.all([fetch('/api/settings'), fetch('/api/models')]);
+      const sd = await sr.json(), md = await mr.json();
+      const s = sd.settings || {};
+      $('set-name').value = s.name || '';
+      $('set-comments').value = s.comments || '';
+      $('set-model-type').value = s.model_type || 'whisper';
+      fillSelect($('set-whisper-model'), md.whisper_models || [], s.model || 'large-v3-turbo');
+      fillSelect($('set-ollama-model'), md.ollama_models || [], s.ollama_model || '');
+      $('set-language').value = s.language || 'ru';
+      $('set-device').value = s.device || 'cuda';
+      $('set-compute').value = s.compute_type || 'int8';
+      $('set-vad').checked = s.vad_filter !== false;
+      $('set-noise').value = s.noise_reduction || 'off';
+      $('set-loudness').checked = !!s.loudness;
+      $('set-diarization-engine').value = s.diarization_engine || 'nemotron';
+      $('set-num-speakers').value = (s.num_speakers == null || s.num_speakers === -1) ? '' : s.num_speakers;
+      $('set-threshold').value = s.diarization_threshold ?? 0.5;
+      $('set-storage-backend').value = s.storage_backend || 'local';
+      $('set-albion-url').value = sd.albion_base_url || s.albion_base_url || '';
+      $('hf-token-status').textContent = sd.hf_token_set ? ('Токен задан' + (sd.hf_token_source ? ' · ' + sd.hf_token_source : '')) : 'Токен не задан';
+      $('albion-token-status').textContent = sd.albion_token_set ? ('Токен задан' + (sd.albion_token_source ? ' · ' + sd.albion_token_source : '')) : 'Токен не задан';
+      const layout = localStorage.getItem('albion-layout') || 'normal';
+      $('set-layout').value = layout;
+      updateModelTypeVisibility();
+      updateDiarizationState();
+    } catch (e) { setStatus('Ошибка загрузки настроек: ' + e.message, false); }
+  }
+  async function saveAll() {
+    const payload = {
+      name: $('set-name').value.trim(),
+      comments: $('set-comments').value,
+      model_type: $('set-model-type').value,
+      model: $('set-whisper-model').value || 'large-v3-turbo',
+      whisper_model: $('set-whisper-model').value || 'large-v3-turbo',
+      ollama_model: $('set-ollama-model').value || '',
+      language: $('set-language').value,
+      device: $('set-device').value,
+      compute_type: $('set-compute').value,
+      vad_filter: $('set-vad').checked,
+      noise_reduction: $('set-noise').value,
+      loudness: $('set-loudness').checked,
+      diarization_engine: $('set-diarization-engine').value,
+      num_speakers: (() => { const v = $('set-num-speakers').value.trim(); return v === '' ? -1 : parseInt(v, 10); })(),
+      diarization_threshold: $('set-threshold').value === '' ? 0.5 : parseFloat($('set-threshold').value),
+      storage_backend: $('set-storage-backend').value,
+      albion_base_url: $('set-albion-url').value.trim(),
+    };
+    try {
+      const r = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || ('HTTP ' + r.status)); }
+      setStatus('Настройки сохранены', true);
+    } catch (e) { setStatus('Ошибка сохранения: ' + e.message, false); }
+  }
+  async function tokenAction(kind, action) {
+    // kind: 'hf' | 'albion'
+    const isHf = kind === 'hf';
+    const field = $(isHf ? 'set-hf-token' : 'set-albion-token');
+    const statusEl = $(isHf ? 'hf-token-status' : 'albion-token-status');
+    try {
+      let resp;
+      if (action === 'save') {
+        const token = field.value.trim();
+        if (!token) { statusEl.textContent = 'Введите token'; return; }
+        resp = await fetch(isHf ? '/api/settings/hf-token' : '/api/settings/albion-token', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }),
+        });
+      } else {
+        resp = await fetch(isHf ? '/api/settings/hf-token/clear' : '/api/settings/albion-token/clear', { method: 'POST' });
+      }
+      const d = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(d.error || 'Ошибка');
+      field.value = '';
+      const setFlag = isHf ? d.hf_token_set : d.albion_token_set;
+      const src = isHf ? d.hf_token_source : d.albion_token_source;
+      statusEl.textContent = setFlag ? ('Токен задан' + (src ? ' · ' + src : '')) : 'Токен не задан';
+      setStatus(isHf ? 'HF token сохранён' : 'Токен Альбион Диска сохранён', true);
+    } catch (e) { statusEl.textContent = 'Ошибка: ' + e.message; }
+  }
+  async function verifyAlbion() {
+    const box = $('albion-verify-result');
+    box.style.display = 'block';
+    box.textContent = 'Проверка подключения…';
+    try {
+      const r = await fetch('/api/settings/storage/verify', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ albion_base_url: $('set-albion-url').value.trim() }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        box.textContent = '✗ ' + (d.error || ('HTTP ' + r.status));
+        return;
+      }
+      const lines = [
+        '✓ Подключение работает',
+        'Адрес: ' + (d.base_url || ''),
+        'Токен: ' + (d.name || '—'),
+        'Права: ' + ((d.scopes || []).join(', ') || '—'),
+        'Папка токена: ' + (d.folder_id || '—'),
+        'Токен действует до: ' + (d.token_expires_at || 'бессрочно'),
+        'Лимит загрузки хранилища (ГБ): ' + ((d.limits && d.limits.max_upload_gb) ?? '—'),
+      ];
+      box.textContent = lines.join('\n');
+    } catch (e) { box.textContent = '✗ ' + e.message; }
+  }
+  $('set-model-type').addEventListener('change', updateModelTypeVisibility);
+  $('set-diarization-engine').addEventListener('change', updateDiarizationState);
+  $('set-layout').addEventListener('change', () => {
+    localStorage.setItem('albion-layout', $('set-layout').value);
+    setStatus('Раскладка сохранена (применится на главной странице)', true);
+  });
+  $('settings-save').addEventListener('click', saveAll);
+  $('hf-token-save').addEventListener('click', () => tokenAction('hf', 'save'));
+  $('hf-token-clear').addEventListener('click', () => tokenAction('hf', 'clear'));
+  $('albion-token-save').addEventListener('click', () => tokenAction('albion', 'save'));
+  $('albion-token-clear').addEventListener('click', () => tokenAction('albion', 'clear'));
+  $('albion-verify-btn').addEventListener('click', verifyAlbion);
+  loadAll();
+</script>
+</body>
+</html>
