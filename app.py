@@ -109,8 +109,8 @@ except ImportError:
     PDF_AVAILABLE = False
 
 # Configuration
-APP_PORT = 5005  # Low-traffic port
-APP_HOST = "0.0.0.0"
+APP_PORT = int(os.environ.get("ALBION_PORT", "5005"))  # Low-traffic port
+APP_HOST = os.environ.get("ALBION_HOST", "0.0.0.0")
 MAX_CONTENT_LENGTH = 5 * 1024 * 1024 * 1024  # 5 GB max upload (large audio/video)
 
 # Allowed extensions

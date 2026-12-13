@@ -15,14 +15,27 @@ Web interface: **http://localhost:5005** (also accessible on local network IP, p
 
 Dependencies (typical): `flask`, `faster-whisper`, `torch`, `python-docx`, `reportlab`, `ollama`, `ffmpeg`. Speech-to-text engine `faster-whisper`, audio decoding `ffmpeg`, optional Ollama server.
 
+### Docker (GPU-ready)
+
+```bash
+docker compose up -d --build
+```
+
+- Image: CUDA 12.4 runtime + cuDNN 9, Ubuntu 24.04, Python 3.12, ffmpeg.
+- `./data` is mounted for the database, settings and audio; `./models` for Whisper/diarization caches.
+- GPU is requested via the compose `deploy.resources` block; delete it for CPU-only.
+- App listens on `0.0.0.0:5005` (override with `ALBION_HOST` / `ALBION_PORT`).
+- Optional Nemotron and DeepFilterNet environments are not baked into the image; install them inside the container only if needed.
+
+
 ## Features
 
 ### Transcription
 - **Models**: faster-whisper `tiny`, `base`, `small`, `medium`, `large-v3`, `large-v3-turbo`
-- **Defaults**: `large-v3`, Russian language, `float32`, VAD on, results streamed in parts (SSE)
+- **Defaults**: `large-v3-turbo`, Russian language, `cuda` / `int8`, VAD on, Nemotron diarization, results streamed in parts (SSE)
 - **Ollama**: local models list + two-stage pipeline (Whisper → Ollama cleanup/format); transcription + content understanding
 - **Settings**: language (auto/ru/en/es/de/fr), device CPU/CUDA, compute type int8/float16/float32, VAD, **comment for model**, job name
-- **Supported formats**: wav, mp3, m4a, flac, ogg, wma, avi, mp4, mov, mkv, webm, flv, wmv, 3gp
+- **Supported formats**: any audio/video container ffmpeg can decode (wav, mp3, m4a, flac, ogg/opus, wma, mp4, mov, mkv, webm, …)
 
 ### Jobs list (persistent)
 Server stores state in `data/albion_dialogs.db` (SQLite); uploaded files in `data/uploads/`. Survives page reloads and browser sessions. Restore settings across reloads.
@@ -82,6 +95,15 @@ Server stores state in `data/albion_dialogs.db` (SQLite); uploaded files in `dat
 - Uses **sherpa-onnx** diarization (no Hugging Face token); models are downloaded on first use into `models/diarization/`.
 - Diarization models are NOT committed; `models/` is gitignored. Falls back to raw transcription if diarization can't run.
 - Real-time streaming shows raw segments; final `done` result replaces it with speaker-separated transcript.
+
+## Storage, conversion and retention
+
+- Any audio/video file is accepted (validated by content, not extension); hard limit `max_upload_mb` (default 1024 MB).
+- Video containers are never stored: the best audio track is extracted with ffmpeg and converted to a FLAC master (16 kHz mono) in `data/storage/source/`.
+- Downloadable processed audio is always MP3 320 kbps stereo; source download returns the FLAC master.
+- Artifacts are tracked in the `artifacts` table with TTL: source 7 days, result MP3 3 days, transcripts 180 days (all configurable in `/settings`).
+- Retention runs hourly and can be triggered from `/settings` («Очистить истёкшее сейчас»). Expired source removes the job from the list but keeps the transcript.
+- Optional Albion Disk backend (`storage_backend=albion`): FLAC/MP3 are uploaded in the background via integration API v1, downloaded through the server when local files are gone, and deleted remotely when TTL expires.
 
 ## Jobs + persistence details
 - **Multiple uploads** at once; uploaded jobs are added to list; **no auto-start** - transcription starts only when per-job start is pressed.
