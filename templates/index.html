@@ -138,7 +138,7 @@
                 140px     /* upload date+time */
                 72px      /* size */
                 72px      /* duration */
-                176px     /* enhance/diarize toggles */
+                252px     /* enhance/diarize/loud toggles */
                 36px      /* save/download */
                 32px;     /* checkbox */
             align-items: center;
@@ -306,7 +306,7 @@
         .checkbox-wrapper label { display: inline; font-weight: normal; margin-bottom: 0; }
 
         @media (max-width: 1100px) {
-            .job-item { grid-template-columns: 24px 10px 76px minmax(40px, 1fr) 118px 30px 26px; }
+            .job-item { grid-template-columns: 24px 10px 76px minmax(30px, 1fr) 172px 30px 26px; }
             .job-date, .job-size, .job-duration { display: none; }
             .job-toggle { font-size: 10px; gap: 2px; }
         }
@@ -352,6 +352,12 @@
             <section class="preview-module" id="preview-section">
                 <div class="module-toolbar">
                     <h3 id="job-preview-title">Результат расшифровки</h3>
+                    <div class="toolbar-actions">
+                        <button class="btn btn-secondary btn-small" id="preview-export-txt" type="button">TXT</button>
+                        <button class="btn btn-secondary btn-small" id="preview-export-docx" type="button">DOCX</button>
+                        <button class="btn btn-secondary btn-small" id="preview-export-pdf" type="button">PDF</button>
+                        <button class="btn btn-secondary btn-small" id="preview-copy" type="button">Копировать</button>
+                    </div>
                     <button class="btn btn-secondary btn-small hidden" id="preview-job-settings" type="button">Настройки задания</button>
                 </div>
                 <div id="job-preview-name" class="preview-name"></div>
@@ -991,6 +997,7 @@
                 try { js = typeof job.settings === 'string' ? JSON.parse(job.settings || '{}') : (job.settings || {}); } catch (_) { js = {}; }
                 const enhanceOn = !!(js.noise_reduction && js.noise_reduction !== 'off');
                 const diarizeOn = js.diarization_engine ? js.diarization_engine !== 'off' : true;
+                const loudOn = !!js.loudness;
                 const menuOpen = openDownloadJobId === job.id ? '' : ' hidden';
                 const checked = selectedForDelete.has(job.id) ? 'checked' : '';
                 const selectedClass = job.id === selectedJobId ? 'job-selected' : '';
@@ -1011,15 +1018,9 @@
                     <div class="job-toggles">
                         <label class="job-toggle" title="Улучшить: ${escapeHtml(js.noise_reduction || 'off')} (настройки)"><input type="checkbox" class="job-enhance-check" data-job-id="${id}" ${enhanceOn ? 'checked' : ''}>Улучшить</label>
                         <label class="job-toggle" title="Диалоги: ${escapeHtml(js.diarization_engine || 'nemotron')} (настройки)"><input type="checkbox" class="job-diarize-check" data-job-id="${id}" ${diarizeOn ? 'checked' : ''}>Диалоги</label>
+                        <label class="job-toggle" title="Громче: нормализация -16 LUFS, пик -1.5 дБ"><input type="checkbox" class="job-loud-check" data-job-id="${id}" ${loudOn ? 'checked' : ''}>Громче</label>
                     </div>
-                    <div class="job-download">
-                        <button class="icon-btn job-download-toggle" data-job-id="${id}" title="Сохранение" ${hasResult ? '' : 'disabled'}>💾</button>
-                        <div class="job-download-menu${menuOpen}">
-                            <a href="/api/jobs/${id}/export?format=txt" download>TXT</a>
-                            <a href="/api/jobs/${id}/export?format=docx" download>DOCX</a>
-                            <a href="/api/jobs/${id}/export?format=pdf" download>PDF</a>
-                        </div>
-                    </div>
+                    <a class="icon-btn" href="/api/jobs/${id}/result-audio" download title="Скачать MP3 (320 kbps)" aria-label="Скачать MP3" style="text-decoration:none;${hasResult ? '' : 'pointer-events:none;opacity:0.4;'}">💾</a>
                     <span class="job-checkbox-cell"><input type="checkbox" class="job-delete-check" data-job-id="${id}" ${checked}></span>
                 </div>`;
             }).join('');
@@ -1461,12 +1462,15 @@
                 }
                 const enh = e.target.closest('.job-enhance-check');
                 const dia = e.target.closest('.job-diarize-check');
-                if (enh || dia) {
-                    const el = enh || dia;
+                const loud = e.target.closest('.job-loud-check');
+                if (enh || dia || loud) {
+                    const el = enh || dia || loud;
                     const jobId = el.dataset.jobId;
                     const on = el.checked;
                     const payload = {};
-                    if (enh) {
+                    if (loud) {
+                        payload.loudness = on;
+                    } else if (enh) {
                         const configured = appSettingsCache.noise_reduction;
                         payload.noise_reduction = on ? (configured && configured !== 'off' ? configured : 'spectral') : 'off';
                     } else {
@@ -1524,6 +1528,45 @@
         document.querySelector('#app-settings-modal .modal-backdrop')?.addEventListener('click', closeAppSettings);
         document.querySelector('#job-settings-modal .modal-backdrop')?.addEventListener('click', closeJobSettings);
         document.getElementById('preview-job-settings')?.addEventListener('click', () => { if (selectedJobId) openJobSettings(selectedJobId); });
+
+        async function exportPreview(format) {
+            const text = resultText ? (resultText.value || '') : '';
+            if (!text.trim()) { showStatus('Нет текста для экспорта', 'error'); return; }
+            try {
+                const resp = await fetch('/api/export', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ text, format }),
+                });
+                if (!resp.ok) throw new Error('Ошибка экспорта');
+                const blob = await resp.blob();
+                const job = jobs.find(j => j.id === selectedJobId);
+                const base = ((job && (job.name || job.filename)) || 'transcription').replace(/\.[^.]+$/, '');
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = base + '.' + format;
+                document.body.appendChild(a); a.click(); a.remove();
+                setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+            } catch (err) { showStatus(`Ошибка экспорта: ${err.message}`, 'error'); }
+        }
+
+        async function copyPreview() {
+            const text = resultText ? (resultText.value || '') : '';
+            if (!text.trim()) { showStatus('Нет текста для копирования', 'error'); return; }
+            try {
+                await navigator.clipboard.writeText(text);
+                showStatus('Скопировано в буфер обмена', 'success');
+            } catch (_) {
+                resultText.focus(); resultText.select();
+                try { document.execCommand('copy'); showStatus('Скопировано в буфер обмена', 'success'); }
+                catch (e) { showStatus('Не удалось скопировать', 'error'); }
+            }
+        }
+
+        document.getElementById('preview-export-txt')?.addEventListener('click', () => exportPreview('txt'));
+        document.getElementById('preview-export-docx')?.addEventListener('click', () => exportPreview('docx'));
+        document.getElementById('preview-export-pdf')?.addEventListener('click', () => exportPreview('pdf'));
+        document.getElementById('preview-copy')?.addEventListener('click', copyPreview);
 
         function trapModalFocus(e) {
             const open = [...document.querySelectorAll('.modal:not(.hidden)')].pop();

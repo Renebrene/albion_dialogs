@@ -156,6 +156,40 @@ DB_PATH = DATA_DIR / "albion_dialogs.db"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
+# Processed-audio results (MP3 320 kbps stereo), one per job
+RESULT_AUDIO_DIR = DATA_DIR / "result_audio"
+RESULT_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _result_mp3_path(job_id: str) -> Path:
+    return RESULT_AUDIO_DIR / f"{job_id}.mp3"
+
+
+def _ensure_result_mp3(job_id: str, src_path: str) -> Path:
+    """Render/store the downloadable result MP3 (320 kbps stereo) for a job."""
+    from denoise_audio import to_mp3_320_stereo
+    dst = _result_mp3_path(job_id)
+    to_mp3_320_stereo(src_path, str(dst))
+    return dst
+
+
+def _apply_loudness_if_enabled(src_path: str, enabled: bool, work_dir: str):
+    """Return (path_to_use, temp_path_or_None) after optional loudnorm step."""
+    if not enabled:
+        return src_path, None
+    from denoise_audio import normalize_loudness
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    dst = str(work / f"{Path(src_path).stem}.loudnorm.wav")
+    normalize_loudness(src_path, dst)
+    return dst, dst
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
 
 def _db_connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30)
@@ -423,6 +457,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "num_speakers": -1,            # -1 auto; positive int = fixed speaker count
     "diarization_threshold": 0.5,  # clustering sensitivity (sherpa)
     "noise_reduction": "off",  # "off" | "deepfilter" | "spectral"
+    "loudness": False,         # "Громче": loudnorm -16 LUFS / TP -1.5 dB (per-job checkbox)
 }
 
 
@@ -1450,6 +1485,7 @@ def uploads():
     noise_reduction = _normalize_noise_reduction(
         request.form.get("noise_reduction", app_defaults.get("noise_reduction", "off"))
     )
+    loudness = _truthy(request.form.get("loudness", str(app_defaults.get("loudness", False))))
     # Strict validation of final effective values (QA P1-2)
     try:
         _validate_whisper_model(model_size)
@@ -1539,6 +1575,7 @@ def uploads():
                     "diarization_threshold": diarization_threshold,
                     "diarization_engine": diarization_engine,
                     "noise_reduction": noise_reduction,
+                    "loudness": loudness,
                 },
             )
             created_jobs.append(get_job_record(job_id))
@@ -1870,7 +1907,7 @@ def delete_jobs():
             # Save/keep transcription in archive BEFORE removing job + file
             archive_transcription(job_id, source_deleted=True, file_deleted=True)
             
-            # Remove original uploaded file
+            # Remove original uploaded file + result MP3 artifact
             stored_path = job.get("stored_path") or ""
             if stored_path:
                 try:
@@ -1879,6 +1916,12 @@ def delete_jobs():
                         p.unlink()
                 except Exception as e:
                     errors.append({"job_id": job_id, "error": str(e)})
+            try:
+                _mp3 = _result_mp3_path(job_id)
+                if _mp3.exists():
+                    _mp3.unlink()
+            except Exception:
+                pass
             
             with _db_connect() as conn:
                 conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
@@ -1968,6 +2011,7 @@ def transcribe_stream():
     noise_reduction = _normalize_noise_reduction(
         request.form.get("noise_reduction", get_app_defaults().get("noise_reduction", "off"))
     )
+    loudness = _truthy(request.form.get("loudness", str(get_app_defaults().get("loudness", False))))
     
     if language in (None, "", "auto"):
         language = None
@@ -2029,6 +2073,7 @@ def transcribe_stream():
             "diarization_threshold": diarization_threshold,
             "diarization_engine": diarization_engine,
             "noise_reduction": noise_reduction,
+            "loudness": loudness,
         },
     )
     
@@ -2042,6 +2087,7 @@ def transcribe_stream():
         full_parts = []
         transcription_segments = []
         cleaned_path = None
+        loud_path = None
         audio_for_processing = str(file_path)
         try:
             if noise_reduction and noise_reduction != "off":
@@ -2055,6 +2101,14 @@ def transcribe_stream():
                     yield sse({"type": "status", "message": f"Шумоподавление пропущено: {denoise_err}"})
                     audio_for_processing = str(file_path)
                     cleaned_path = None
+            if loudness:
+                try:
+                    audio_for_processing, loud_path = _apply_loudness_if_enabled(
+                        audio_for_processing, True, str(UPLOADS_DIR / "_denoised"))
+                    yield sse({"type": "status", "message": "Громче: нормализация -16 LUFS, пик -1.5 дБ"})
+                except Exception as loud_err:
+                    app.logger.warning(f"Loudnorm skipped: {loud_err}")
+                    yield sse({"type": "status", "message": f"Нормализация громкости пропущена: {loud_err}"})
             for seg in stream_job_segments_process(
                 job_id=job_id,
                 audio_path=audio_for_processing,
@@ -2097,6 +2151,12 @@ def transcribe_stream():
                 except Exception as diar_err:
                     app.logger.warning(f"Speaker diarization skipped: {diar_err}")
             
+            try:
+                if transcription_segments:
+                    _ensure_result_mp3(job_id, audio_for_processing)
+            except Exception as mp3_err:
+                app.logger.warning(f"Result MP3 generation skipped: {mp3_err}")
+            
             with JOBS_LOCK:
                 stopped = bool(JOBS.get(job_id, {}).get("stop"))
             
@@ -2125,6 +2185,8 @@ def transcribe_stream():
             try:
                 if cleaned_path and os.path.exists(cleaned_path):
                     os.unlink(cleaned_path)
+                if loud_path and os.path.exists(loud_path):
+                    os.unlink(loud_path)
             except Exception:
                 pass
             # NOTE: original uploaded file kept in UPLOADS_DIR (not deleted)
@@ -2212,6 +2274,9 @@ def rerun_job_stream(job_id: str):
         or get_app_defaults().get("noise_reduction")
         or "off"
     )
+    loudness = _truthy(
+        overrides.get("loudness", current_settings.get("loudness", get_app_defaults().get("loudness", False)))
+    )
     # Strict validation of rerun overrides (QA P1-2)
     try:
         _validate_whisper_model(model_size)
@@ -2249,6 +2314,7 @@ def rerun_job_stream(job_id: str):
         "diarization_threshold": diarization_threshold,
         "diarization_engine": diarization_engine,
         "noise_reduction": noise_reduction,
+        "loudness": loudness,
     })
     
     update_job(
@@ -2269,6 +2335,7 @@ def rerun_job_stream(job_id: str):
         full_parts = []
         transcription_segments = []
         cleaned_path = None
+        loud_path = None
         audio_for_processing = stored_path
         try:
             if noise_reduction and noise_reduction != "off":
@@ -2285,6 +2352,14 @@ def rerun_job_stream(job_id: str):
                     yield sse({"type": "status", "message": f"Шумоподавление пропущено: {denoise_err}"})
                     audio_for_processing = stored_path
                     cleaned_path = None
+            if loudness:
+                try:
+                    audio_for_processing, loud_path = _apply_loudness_if_enabled(
+                        audio_for_processing, True, str(UPLOADS_DIR / "_denoised"))
+                    yield sse({"type": "status", "message": "Громче: нормализация -16 LUFS, пик -1.5 дБ"})
+                except Exception as loud_err:
+                    app.logger.warning(f"Loudnorm skipped: {loud_err}")
+                    yield sse({"type": "status", "message": f"Нормализация громкости пропущена: {loud_err}"})
 
             for seg in stream_job_segments_process(
                 job_id=job_id,
@@ -2328,6 +2403,12 @@ def rerun_job_stream(job_id: str):
                 except Exception as diar_err:
                     app.logger.warning(f"Speaker diarization skipped: {diar_err}")
             
+            try:
+                if transcription_segments:
+                    _ensure_result_mp3(job_id, audio_for_processing)
+            except Exception as mp3_err:
+                app.logger.warning(f"Result MP3 generation skipped: {mp3_err}")
+            
             with JOBS_LOCK:
                 stopped = bool(JOBS.get(job_id, {}).get("stop"))
             
@@ -2348,6 +2429,8 @@ def rerun_job_stream(job_id: str):
             try:
                 if cleaned_path and os.path.exists(cleaned_path):
                     os.unlink(cleaned_path)
+                if loud_path and os.path.exists(loud_path):
+                    os.unlink(loud_path)
             except Exception:
                 pass
     
@@ -2474,6 +2557,9 @@ def rerun_job(job_id: str):
         or get_app_defaults().get("noise_reduction")
         or "off"
     )
+    _loudness = _truthy(
+        overrides.get("loudness", _current_settings.get("loudness", get_app_defaults().get("loudness", False)))
+    )
     
     settings = {
         "model": whisper_model,
@@ -2489,6 +2575,7 @@ def rerun_job(job_id: str):
         "diarization_threshold": _diar_threshold,
         "diarization_engine": _diar_engine,
         "noise_reduction": _noise_reduction,
+        "loudness": _loudness,
     }
     
     update_job(
@@ -2512,6 +2599,7 @@ def rerun_job(job_id: str):
     )
     
     cleaned_path = None
+    loud_path = None
     audio_for_processing = stored_path
     if _noise_reduction and _noise_reduction != "off":
         try:
@@ -2522,11 +2610,20 @@ def rerun_job(job_id: str):
             app.logger.warning(f"Noise reduction skipped (sync rerun): {denoise_err}")
             audio_for_processing = stored_path
             cleaned_path = None
+    if _loudness:
+        try:
+            audio_for_processing, loud_path = _apply_loudness_if_enabled(
+                audio_for_processing, True, str(UPLOADS_DIR / "_denoised"))
+        except Exception as loud_err:
+            app.logger.warning(f"Loudnorm skipped (sync rerun): {loud_err}")
+            loud_path = None
 
     def _cleanup_cleaned():
         try:
             if cleaned_path and os.path.exists(cleaned_path):
                 os.unlink(cleaned_path)
+            if loud_path and os.path.exists(loud_path):
+                os.unlink(loud_path)
         except Exception:
             pass
 
@@ -2587,6 +2684,11 @@ def rerun_job(job_id: str):
             JOBS.pop(job_id, None)
         update_job(job_id, status="failed", error=error_msg, finished_at=time.time())
         abort(500, f"Rerun failed: {error_msg}")
+    try:
+        if text:
+            _ensure_result_mp3(job_id, audio_for_processing)
+    except Exception as mp3_err:
+        app.logger.warning(f"Result MP3 generation skipped (sync rerun): {mp3_err}")
     _cleanup_cleaned()
     
     with JOBS_LOCK:
@@ -2679,6 +2781,9 @@ def update_job_settings(job_id: str):
             abort(400, f"Invalid noise_reduction: {payload.get('noise_reduction')!r} (expected 'off', 'spectral' or 'deepfilter')")
         current_settings["noise_reduction"] = nr
         settings_changed = True
+    if "loudness" in payload:
+        current_settings["loudness"] = _truthy(payload.get("loudness"))
+        settings_changed = True
     for key in ("num_speakers", "diarization_threshold"):
         if key not in payload:
             continue
@@ -2699,6 +2804,51 @@ def update_job_settings(job_id: str):
         update_job(job_id, **fields)
     
     return jsonify(get_job_record(job_id))
+
+
+@app.route("/api/jobs/<job_id>/result-audio", methods=["GET"])
+def download_result_audio(job_id: str):
+    """Download processed audio result as MP3 320 kbps stereo (generated if missing)."""
+    job = get_job_record(job_id)
+    if job is None:
+        abort(404, f"Job not found: {job_id}")
+
+    mp3_path = _result_mp3_path(job_id)
+    if not mp3_path.exists():
+        stored_path = job.get("stored_path") or ""
+        if not stored_path or not Path(stored_path).exists():
+            abort(404, "Original file not found on server")
+        try:
+            _settings = json.loads(job.get("settings") or "{}")
+        except Exception:
+            _settings = {}
+        if not isinstance(_settings, dict):
+            _settings = {}
+        src_for_mp3 = stored_path
+        tmp_wav = None
+        try:
+            if _truthy(_settings.get("loudness")):
+                tmp_wav = str(TEMP_DIR / f"{job_id[:8]}_loudnorm.wav")
+                src_for_mp3, _ = _apply_loudness_if_enabled(stored_path, True, str(TEMP_DIR))
+                tmp_wav = src_for_mp3
+            _ensure_result_mp3(job_id, src_for_mp3)
+        except Exception as e:
+            abort(500, f"Could not generate result MP3: {e}")
+        finally:
+            try:
+                if tmp_wav and os.path.exists(tmp_wav):
+                    os.unlink(tmp_wav)
+            except Exception:
+                pass
+
+    raw_base = (job.get("name") or job.get("filename") or "transcription").strip()
+    base_name = secure_filename(raw_base.rsplit(".", 1)[0]) or "transcription"
+    return send_file(
+        str(mp3_path),
+        as_attachment=True,
+        download_name=f"{base_name}.mp3",
+        mimetype="audio/mpeg",
+    )
 
 
 @app.route("/api/jobs/<job_id>/export", methods=["GET"])

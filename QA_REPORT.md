@@ -35,13 +35,14 @@
 - **Фикс:** серверная валидация всех enum allowlist'ами, clamp числовых диапазонов, 400 на невалидный ввод. UI уже частично маскирует проблему (`Math.max(1, …)` превращает 0/отрицательные в 1 молча).
   **Сделано:** строгие хелперы (`_validate_whisper_model/_validate_choice/_validate_language/_validate_num_speakers/_validate_diarization_threshold`, `_strict_*`) подключены в `save_app_defaults` (+400 в роуте), настройки задания, `/api/uploads` и rerun-потоки. Диапазоны: threshold 0.1–2.0, num_speakers ≤32, модели — только список UI, device/compute — allowlist, язык — ISO-паттерн. Повторная батарея: все невалидные кейсы → 400, валидные → 200; полный цикл (spectral+nemotron) после изменений работает.
 
-### P1-3. DeepFilterNet-бэкенд «доступен», но не работает из коробки
+### P1-3. DeepFilterNet-бэкенд «доступен», но не работает из коробки — ✅ ИСПРАВЛЕНО (2026-12-13)
 
 - `deepfilter_available()` возвращает `True`, если существует venv-python (даже пустой) — `/api/models` врёт.
 - Фактически: `deepfilternet` не тянет torch → `ModuleNotFoundError: torch`. После доустановки актуального torch/torchaudio (2.11) — `ModuleNotFoundError: torchaudio.backend` (deepfilternet 0.5.6 несовместим с новым torchaudio).
 - Нужна закреплённая пара версий (torch/torchaudio 2.5.1+cpu в отдельном venv `.venv-deepfilter`, Python 3.11) + проверка доступности реальным импортом/пробным запуском.
   *(Перепроверка на 2.5.1 — установка прервана по 30-мин таймауту загрузки; команда для ручного запуска: `bash scripts/setup_deepfilter_venv.sh`.)*
 - В пайплайне ошибка гасится: задание идёт без очистки с записью в SSE-статусе — пользователь может не заметить, что «Улучшить» не применилось.
+  **Сделано:** pinned torch/torchaudio 2.5.1+cpu в `.venv-deepfilter` (Python 3.11, скрипт `scripts/setup_deepfilter_venv.sh`); исправлен вызов CLI (убран неподдерживаемый `--output-type`); первый запуск качает модель DeepFilterNet (283 с на 10 c), повторные — 2,5 с на 10 c CPU; end-to-end задание с `noise_reduction=deepfilter` завершается штатно.
 
 ### P2-1. Меню скачивания закрывается поллингом каждые 3 секунды — ✅ ИСПРАВЛЕНО (2026-12-13)
 

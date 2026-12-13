@@ -311,7 +311,7 @@ def denoise_with_deepfilter(src_wav: str, dst_wav: str) -> str:
     cli = _deepfilter_cli()
     if cli:
         out_dir = str(Path(dst_wav).parent)
-        cmd = cli + ['-o', out_dir, '--output-type', 'wav', src_wav]
+        cmd = cli + ['-o', out_dir, src_wav]
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3600)
         if r.returncode != 0:
             raise RuntimeError((r.stderr or r.stdout or 'deepFilter failed')[-2000:])
@@ -403,3 +403,64 @@ def noise_reduction_status() -> Dict[str, Any]:
         'spectral': {'available': True, 'note': 'NumPy spectral NR (audio_cleanup/denoise.py)'},
         'deepfilter': {'available': deepfilter_available(), 'note': 'DeepFilterNet (pip install deepfilternet)'},
     }
+
+
+# ----------------------------- loudness (Громче) -----------------------------
+# Speech/dialogue loudness target: -16 LUFS integrated (podcast/dialogue
+# adaptation of EBU R128), true-peak ceiling -1.5 dBTP headroom.
+LOUDNORM_I = -16.0
+LOUDNORM_TP = -1.5
+LOUDNORM_LRA = 11.0
+_LOUD_COMP = "acompressor=threshold=-18dB:ratio=2:attack=5:release=150:makeup=1"
+
+
+def normalize_loudness(src_path: str, dst_wav: str, target_i: float = LOUDNORM_I,
+                       true_peak: float = LOUDNORM_TP, lra: float = LOUDNORM_LRA) -> str:
+    """Normalize loudness to target LUFS with gentle compression + true-peak headroom.
+
+    Two-pass ffmpeg loudnorm (measurement pass, then measured linear/dynamic pass).
+    A mild compressor runs before loudnorm in both passes. Output: WAV used for ASR/mp3.
+    """
+    import json as _json
+
+    def _ffmpeg(args):
+        return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3600)
+
+    chain = f"{_LOUD_COMP},loudnorm=I={target_i}:TP={true_peak}:LRA={lra}"
+    # Pass 1: measure
+    r1 = _ffmpeg(['ffmpeg', '-hide_banner', '-i', src_path, '-vn', '-af',
+                  chain + ':print_format=json', '-f', 'null', '-'])
+    measured = None
+    if r1.returncode == 0:
+        err = r1.stderr or ''
+        start = err.rfind('{')
+        if start >= 0:
+            try:
+                measured = _json.loads(err[start:err.rfind('}') + 1])
+            except Exception:
+                measured = None
+    if measured:
+        af2 = (
+            f"{_LOUD_COMP},loudnorm=I={target_i}:TP={true_peak}:LRA={lra}"
+            f":measured_I={measured.get('input_i')}:measured_TP={measured.get('input_tp')}"
+            f":measured_LRA={measured.get('input_lra')}:measured_thresh={measured.get('input_thresh')}"
+            f":offset={measured.get('target_offset')}:linear=true"
+        )
+    else:
+        af2 = chain
+    r2 = _ffmpeg(['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error', '-i', src_path,
+                  '-vn', '-af', af2, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', dst_wav])
+    if r2.returncode != 0:
+        raise RuntimeError((r2.stderr or 'loudnorm failed')[-2000:])
+    return dst_wav
+
+
+def to_mp3_320_stereo(src_path: str, dst_mp3: str) -> str:
+    """Render downloadable result audio: MP3 320 kbps stereo (only result format)."""
+    _run([
+        'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+        '-i', src_path,
+        '-vn', '-ac', '2', '-ar', '44100', '-b:a', '320k', '-codec:a', 'libmp3lame',
+        dst_mp3,
+    ])
+    return dst_mp3
