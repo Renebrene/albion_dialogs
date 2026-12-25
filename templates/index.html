@@ -1304,6 +1304,10 @@
         document.querySelector('#job-settings-modal .modal-backdrop')?.addEventListener('click', closeJobSettings);
         document.getElementById('preview-job-settings')?.addEventListener('click', () => { if (selectedJobId) openJobSettings(selectedJobId); });
 
+        // Footer navigation buttons (separate pages)
+        document.getElementById('old-transcriptions')?.addEventListener('click', () => { window.location.href = '/transcriptions'; });
+        document.getElementById('app-settings')?.addEventListener('click', () => { window.location.href = '/settings'; });
+
         async function openInfoModal() {
             document.getElementById('info-modal')?.classList.remove('hidden');
             const el = document.getElementById('info-defaults');
