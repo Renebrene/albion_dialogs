@@ -268,6 +268,7 @@
         .status-success { background-color: #e8f8f5; color: var(--success); border: 1px solid #c8e6c9; }
         .status-error { background-color: #f8e8e8; color: var(--danger); border: 1px solid #f5c6cb; }
         .status-info { background-color: #e3f2fd; color: var(--accent); border: 1px solid #bbdefb; }
+        .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
         .hidden { display: none !important; }
 
         /* ================= IV. Sticky footer ================= */
@@ -414,8 +415,8 @@
                     <h2>Список заданий</h2>
                     <div class="toolbar-actions">
                         <button class="btn btn-danger btn-small" id="preload-models-btn" type="button">Загрузить модели в память</button>
-                        <button class="btn btn-secondary btn-small" id="refresh-jobs">Обновить</button>
-                        <button class="btn btn-danger btn-small" id="delete-selected" disabled>Удалить выбранные</button>
+                        <button class="btn btn-secondary btn-small" id="refresh-jobs" type="button">Обновить</button>
+                        <button class="btn btn-danger btn-small" id="delete-selected" disabled type="button">Удалить выбранные</button>
                     </div>
                 </div>
                 <div id="jobs-list" class="jobs-list"></div>
@@ -434,6 +435,7 @@
                     <button class="btn btn-secondary btn-small hidden" id="preview-job-settings" type="button">Настройки задания</button>
                 </div>
                 <div id="job-preview-name" class="preview-name"></div>
+                <label class="sr-only" for="job-preview-result">Результат расшифровки</label>
                 <textarea id="job-preview-result" class="preview-text" readonly placeholder="Результат появится здесь... или в реальном времени"></textarea>
             </section>
         </main>
@@ -679,198 +681,6 @@
         }
 
         // ---------- Models ----------
-        // ---------- Old transcriptions archive ----------
-        async function renderOldTranscriptions() {
-            const list = document.getElementById('old-transcriptions-list');
-            if (!list) return;
-            list.innerHTML = '<p style="color:#5f6b7a;font-size:12px;">Загрузка...</p>';
-            
-            try {
-                const resp = await fetch('/api/transcriptions?limit=1000');
-                const data = await resp.json();
-                const items = data.transcriptions || [];
-                
-                if (!items.length) {
-                    list.innerHTML = '<p style="color:#5f6b7a;font-size:12px;margin:0;">Нет сохранённых расшифровок</p>';
-                    return;
-                }
-                
-                list.innerHTML = items.map(t => {
-                    const id = escapeHtml(t.id);
-                    const name = escapeHtml(t.name || t.filename || 'без имени');
-                    const created = escapeHtml(formatJobDate(t.created_at));
-                    const model = escapeHtml(t.model || '');
-                    const status = escapeHtml(statusLabel(t.status || ''));
-                    const result = t.result || '';
-                    const preview = escapeHtml(result.substring(0, 300));
-                    const fileDeleted = t.file_deleted ? ' · файл удалён' : '';
-                    const sourceDeleted = t.source_deleted ? ' · задание удалено' : '';
-                    
-                    return `<div class="job-item" style="grid-template-columns:1fr;" data-transcription-id="${id}">
-                        <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap;">
-                            <div class="job-name">${name}</div>
-                            <button class="btn-small btn-primary old-transcription-open" data-transcription-id="${id}">Открыть</button>
-                        </div>
-                        <div class="job-meta">${created} · ${status}${model ? ' · ' + model : ''}${fileDeleted}${sourceDeleted}</div>
-                        ${preview ? `<div class="job-preview">${preview}${result.length > 300 ? '...' : ''}</div>` : ''}
-                    </div>`;
-                }).join('');
-                
-                // Click open
-                list.querySelectorAll('.old-transcription-open').forEach(btn => {
-                    btn.addEventListener('click', async function() {
-                        const tid = btn.dataset.transcriptionId;
-                        // render into main preview; result + name
-                        renderResult('');
-                        renderPreview({ id: tid, result: '' });
-                        // fetch full archive record - it already has result; find in list
-                        const full = items.find(x => x.id === tid);
-                        if (full) renderPreview({ id: full.id, name: full.name, filename: full.filename, result: full.result });
-                        document.getElementById('old-transcriptions-modal')?.classList.add('hidden');
-                    });
-                });
-            } catch (err) { list.innerHTML = `<p style="color:#e74c3c;">${escapeHtml(err.message)}</p>`; }
-        }
-
-        async function openOldTranscriptions() {
-            document.getElementById('old-transcriptions-modal')?.classList.remove('hidden');
-            await renderOldTranscriptions();
-        }
-
-        // ---------- App-wide defaults ----------
-        function fillSelectOptions(selectId, options, currentValue) {
-            const sel = document.getElementById(selectId);
-            if (!sel) return;
-            const opts = (options || []).filter(v => v != null);
-            if (!opts.length) { sel.innerHTML = '<option value="" disabled>Нет доступных моделей</option>'; return; }
-            sel.innerHTML = opts.map(v => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join('');
-            if (currentValue && opts.includes(currentValue)) sel.value = currentValue;
-        }
-
-        function updateAppSettingsModelVisibility() {
-            const type = document.getElementById('app-setting-model-type')?.value || 'whisper';
-            document.getElementById('app-setting-whisper-wrapper')?.classList.toggle('hidden', type !== 'whisper');
-            document.getElementById('app-setting-ollama-wrapper')?.classList.toggle('hidden', type !== 'ollama');
-        }
-
-        async function openAppSettings() {
-            try {
-                const resp = await fetch('/api/settings');
-                const data = await resp.json();
-                const s = data.settings || {};
-                appSettingsCache = s;
-                
-                const whisperModels = availableModels.whisper_models || [];
-                const ollamaModels = availableModels.ollama_models || [];
-                
-                setVal('app-setting-name', s.name || '');
-                setVal('app-setting-comments', s.comments || '');
-                setVal('app-setting-model-type', s.model_type || 'whisper');
-                setVal('app-setting-language', s.language || 'ru');
-                setVal('app-setting-device', s.device || 'cuda');
-                setVal('app-setting-compute-type', s.compute_type || 'int8');
-                setChecked('app-setting-vad', s.vad_filter !== false);
-                setVal('app-setting-noise-reduction', s.noise_reduction || 'off');
-                setVal('app-setting-diarization-engine', s.diarization_engine || 'nemotron');
-                updateDiarizationFieldState('app-setting');
-                const appNumSpeakers = s.num_speakers ?? -1;
-                setVal('app-setting-num-speakers', appNumSpeakers === -1 || appNumSpeakers === 0 ? '' : appNumSpeakers);
-                setVal('app-setting-diarization-threshold', s.diarization_threshold ?? 0.5);
-                
-                // Hugging Face token - never prefill secret; show only whether set
-                setVal('app-setting-hf-token', '');
-                const hfStatus = document.getElementById('app-setting-hf-token-status');
-                if (hfStatus) {
-                    hfStatus.textContent = data.hf_token_set
-                        ? ('Токен задан' + (data.hf_token_source ? ' · ' + data.hf_token_source : ''))
-                        : 'Токен не задан';
-                }
-                
-                fillSelectOptions('app-setting-whisper-model', whisperModels, s.model || 'large-v3-turbo');
-                fillSelectOptions('app-setting-ollama-model', ollamaModels, s.ollama_model || '');
-                
-                updateAppSettingsModelVisibility();
-                document.getElementById('app-settings-modal')?.classList.remove('hidden');
-            } catch (err) { showStatus(`Ошибка настроек: ${err.message}`, 'error'); }
-        }
-
-        function closeAppSettings() { document.getElementById('app-settings-modal')?.classList.add('hidden'); }
-
-        async function saveHfToken() {
-            const tokenField = document.getElementById('app-setting-hf-token');
-            const status = document.getElementById('app-setting-hf-token-status');
-            const token = (tokenField?.value || '').trim();
-            
-            if (!token) {
-                if (status) status.textContent = 'Введите token';
-                showStatus('Введите HF token', 'error');
-                return;
-            }
-            
-            try {
-                const resp = await fetch('/api/settings/hf-token', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ token })   // secret goes only to app server, never logs
-                });
-                let data = null; try { data = await readJsonResponse(resp); } catch (_) { data = null; }
-                if (resp.ok) {
-                    if (tokenField) tokenField.value = '';
-                    if (status) status.textContent = 'Токен сохранён · saved';
-                    showStatus('Hugging Face token сохранён', 'success');
-                } else {
-                    const msg = (data && (data.error || data.description)) || 'Ошибка сохранения token';
-                    if (status) status.textContent = msg;
-                    showStatus(msg, 'error');
-                }
-            } catch (err) {
-                if (status) status.textContent = err.message;
-                showStatus(`Ошибка token: ${err.message}`, 'error');
-            }
-        }
-
-        async function clearHfToken() {
-            const tokenField = document.getElementById('app-setting-hf-token');
-            const status = document.getElementById('app-setting-hf-token-status');
-            try {
-                const resp = await fetch('/api/settings/hf-token/clear', { method: 'POST' });
-                if (resp.ok) {
-                    if (tokenField) tokenField.value = '';
-                    if (status) status.textContent = 'Токен не задан';
-                    showStatus('Hugging Face token удалён', 'success');
-                } else showStatus('Не удалось удалить token', 'error');
-            } catch (err) { showStatus(`Ошибка удаления token: ${err.message}`, 'error'); }
-        }
-
-        async function saveAppSettings() {
-            const payload = {
-                name: (getVal('app-setting-name') || '').trim(),
-                comments: getVal('app-setting-comments') || '',
-                model_type: getVal('app-setting-model-type') || 'whisper',
-                model: getVal('app-setting-whisper-model') || 'large-v3-turbo',
-                whisper_model: getVal('app-setting-whisper-model') || 'large-v3-turbo',
-                ollama_model: getVal('app-setting-ollama-model') || '',
-                language: getVal('app-setting-language') || 'ru',
-                device: getVal('app-setting-device') || 'cuda',
-                compute_type: getVal('app-setting-compute-type') || 'int8',
-                vad_filter: !!document.getElementById('app-setting-vad')?.checked,
-                noise_reduction: getVal('app-setting-noise-reduction') || 'off',
-                diarization_engine: getVal('app-setting-diarization-engine') || 'nemotron',
-                num_speakers: (() => { const raw=(getVal('app-setting-num-speakers')||'').trim(); return raw==='' ? -1 : Math.max(1, parseInt(raw,10)||-1); })(),
-                diarization_threshold: getVal('app-setting-diarization-threshold') === '' ? 0.5 : (parseFloat(getVal('app-setting-diarization-threshold')) || 0.5),
-            };
-            
-            try {
-                const resp = await fetch('/api/settings', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                });
-                if (resp.ok) { showStatus('Настройки по умолчанию сохранены', 'success'); closeAppSettings(); }
-                else { let m='Ошибка'; try{const d=await resp.json();m=d.error||d.description||m;}catch(_){} showStatus(m,'error'); }
-            } catch (err) { showStatus(`Ошибка сохранения: ${err.message}`, 'error'); }
-        }
-
         async function loadModels() {
             try {
                 const response = await fetch('/api/models');
@@ -928,7 +738,7 @@
         function updateNemotronAvailability() {
             const info = availableModels?.diarization_engines?.nemotron;
             const isAvailable = info ? info.available !== false : true;
-            ['app-setting-diarization-engine', 'job-setting-diarization-engine'].forEach(id => {
+            ['job-setting-diarization-engine'].forEach(id => {
                 const sel = document.getElementById(id);
                 if (!sel) return;
                 const opt = Array.from(sel.options).find(o => o.value === 'nemotron');
@@ -1491,20 +1301,6 @@
         document.getElementById('job-setting-model-type')?.addEventListener('change', updateJobSettingsModelVisibility);
         document.getElementById('job-setting-diarization-engine')?.addEventListener('change', () => updateDiarizationFieldState('job-setting'));
         
-        // Footer buttons
-        document.getElementById('old-transcriptions')?.addEventListener('click', () => { window.location.href = '/transcriptions'; });
-        document.getElementById('old-transcriptions-close')?.addEventListener('click', () => document.getElementById('old-transcriptions-modal')?.classList.add('hidden'));
-        document.getElementById('old-transcriptions-refresh')?.addEventListener('click', renderOldTranscriptions);
-        document.querySelector('#old-transcriptions-modal .modal-backdrop')?.addEventListener('click', () => document.getElementById('old-transcriptions-modal')?.classList.add('hidden'));
-        
-        document.getElementById('app-settings')?.addEventListener('click', () => { window.location.href = '/settings'; });
-        document.getElementById('app-setting-cancel')?.addEventListener('click', closeAppSettings);
-        document.getElementById('app-setting-save')?.addEventListener('click', saveAppSettings);
-        document.getElementById('app-setting-hf-token-save')?.addEventListener('click', saveHfToken);   // separate token button
-        document.getElementById('app-setting-hf-token-clear')?.addEventListener('click', clearHfToken);
-        document.getElementById('app-setting-model-type')?.addEventListener('change', updateAppSettingsModelVisibility);
-        document.getElementById('app-setting-diarization-engine')?.addEventListener('change', () => updateDiarizationFieldState('app-setting'));
-        document.querySelector('#app-settings-modal .modal-backdrop')?.addEventListener('click', closeAppSettings);
         document.querySelector('#job-settings-modal .modal-backdrop')?.addEventListener('click', closeJobSettings);
         document.getElementById('preview-job-settings')?.addEventListener('click', () => { if (selectedJobId) openJobSettings(selectedJobId); });
 
@@ -1591,8 +1387,6 @@
         document.addEventListener('keydown', e => {
             if (e.key === 'Escape') {
                 closeJobSettings();
-                document.getElementById('app-settings-modal')?.classList.add('hidden');
-                document.getElementById('old-transcriptions-modal')?.classList.add('hidden');
                 document.getElementById('info-modal')?.classList.add('hidden');
             }
             if (e.key === 'Tab') trapModalFocus(e);

@@ -27,6 +27,7 @@
   .item-preview { color:#475569; font-size:13px; margin-top:8px; white-space:pre-wrap; word-break:break-word; }
   #current-wrap { display:none; margin-top:18px; }
   #current-text { background:#fff; border:1px solid var(--border); border-radius:10px; padding:16px; white-space:pre-wrap; word-break:break-word; font-size:14px; line-height:1.55; max-height:60vh; overflow:auto; }
+  .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
   .empty { color:var(--muted); font-size:14px; padding:20px 4px; }
   #status { font-size:13px; margin-bottom:10px; min-height:18px; }
   .ok { color:#16a34a; } .err { color:var(--danger); }
@@ -40,7 +41,8 @@
   </div>
   <div id="status"></div>
   <div class="toolbar">
-    <input type="search" id="tr-search" placeholder="Поиск по имени файла…">
+    <label class="sr-only" for="tr-search">Поиск по имени файла</label>
+    <input type="search" id="tr-search" placeholder="Поиск по имени файла…" aria-label="Поиск по имени файла">
     <button class="btn secondary" id="tr-refresh" type="button">Обновить</button>
   </div>
   <div id="tr-list"><div class="empty">Загрузка…</div></div>
